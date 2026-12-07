@@ -1,0 +1,16 @@
+{
+  "name": "kicad-verif",
+  "version": "0.1.0",
+  "description": "Stage-gated verification harness and hierarchical skills for KiCad PCB & PCBA design with AI coding agents (inspired by pstack).",
+  "author": "loutlot",
+  "license": "MIT",
+  "skills": [
+    "skills/kicad-verif",
+    "skills/principles"
+  ],
+  "agents": [
+    "agents/datasheet-auditor.md",
+    "agents/placement-auditor.md",
+    "agents/routing-auditor.md"
+  ]
+}
