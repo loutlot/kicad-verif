@@ -69,6 +69,17 @@ class LearnedFromReviewsTests(unittest.TestCase):
         self.assertTrue(audit_pcb.sharp_angles([seg((1, 0)), seg((0, 1))], 95))  # 90 degree bend
         self.assertTrue(audit_pcb.sharp_angles([seg((1, 0)), seg((-1, 0)), seg((1, 1))], 95))
 
+    def test_bend_inside_pad_is_ignored(self):
+        def seg(end):
+            return {"net": "N", "layer": "F.Cu", "start": (0, 0), "end": end, "arc": False, "length": 1, "width": 0.2}
+        pad = {"ref": "R1", "num": "1", "net": "N", "type": "smd", "shape": "rect", "x": 0, "y": 0,
+               "w": 1, "h": 1, "angle": 0, "layers": ["F.Cu"]}
+        def flagged(pads):
+            board = {"copper": ["F.Cu"], "zones": [], "vias": [], "pads": pads, "segments": [seg((1, 0)), seg((0, 1))]}
+            return any(f["id"] == "trace_angle:N" for f in audit_pcb.routing_checks(board, {"min_trace_angle_deg": 95}))
+        self.assertFalse(flagged([pad]))
+        self.assertTrue(flagged([{**pad, "x": 5}]))
+
     def test_neckdown_is_bounded(self):
         board = {"copper": ["F.Cu"], "zones": [], "vias": [], "pads": [{"ref": "J1", "num": "1", "net": "P", "type": "thru_hole"}],
                  "segments": [{"net": "P", "layer": "F.Cu", "width": 0.6, "length": 1.5}]}

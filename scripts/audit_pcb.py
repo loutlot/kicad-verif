@@ -286,6 +286,9 @@ def routing_checks(board: dict[str, Any], profile: dict[str, Any]) -> list[dict[
     # Optional house style: no bends or branches sharper than the declared angle.
     if profile.get("min_trace_angle_deg"):
         for net, layer, x, y in sharp_angles(board["segments"], profile["min_trace_angle_deg"]):
+            if any(p["net"] == net and (layer in p["layers"] or "*.Cu" in p["layers"])
+                   and pad_edge_distance(x, y, p) <= 0 for p in board["pads"]):
+                continue  # hidden inside the pad copper
             out.append(finding("WARN", f"trace_angle:{net}", f"{net} on {layer} has a sharp angle at ({x},{y})"))
 
     # Via drill opening on a solderable SMD land. Allowed only if the fab process fills/caps it.
