@@ -1,242 +1,306 @@
 #!/usr/bin/env python3
 """
-ci_verify.py — Deterministic CI verification runner for kicad-verif.
+ci_verify.py — Deterministic checks for one stage of a project described by <dir>/kicad-verif.json.
 
-Enforces pstack-style mechanical verification before any subagent audit or stage lock:
-  - Stage 1: kicad-cli sch erc (0 errors/warnings) + BOM placeholder rejection
-  - Stage 2: kicad-cli pcb drc (0 placement/courtyard/clearance/hole/silk violations) + placement manifest export
-  - Stage 3: kicad-cli pcb drc (0 unconnected/shorts/dangling) + audit_pcb.py --strict + Stage 2 placement match
-  - Stage 4: kicad-cli pcb drc --schematic-parity (verified non-empty execution) + audit_pcb.py --strict + BOM check
-  - Emits a signed CI report JSON (--out-json) required by gate_check.py lock.
+Always verifies the previous gates first. Writes <dir>/.kicad-verif/ci_stage_N.json with every
+input hash and finding. Any unexpected condition (tool error, odd report, missing file) is a FAIL.
+Set KICAD_CLI to override the kicad-cli executable.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
+import csv
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 
-PLACEMENT_BLOCKERS = {
-    "courtyards_overlap",
-    "clearance",
-    "hole_clearance",
-    "hole_to_hole",
-    "silk_over_copper",
-    "silk_overlap",
-    "silk_edge_clearance",
-    "shorting_items",
-    "tracks_crossing",
-    "footprint_type_mismatch",
-}
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import audit_pcb as pcbmod  # noqa: E402
+import gate_check as gate  # noqa: E402
 
-ROUTING_BLOCKERS = PLACEMENT_BLOCKERS | {
-    "via_dangling",
-    "track_dangling",
-    "solder_mask_bridge",
-    "copper_edge_clearance",
-}
-
-PARITY_BLOCKERS = ROUTING_BLOCKERS | {
-    "net_conflict",
-    "missing_footprint",
-    "extra_footprint",
-    "duplicate_footprint",
-}
-
-BOM_PLACEHOLDER_RE = re.compile(r"\b(VERIFY_[A-Z0-9_]*|TBD|TODO|PLACEHOLDER|UNKNOWN)\b", re.IGNORECASE)
+RISKS = (
+    "power_input_protection", "power_sequencing_boot_state", "decoupling_bulk_inrush",
+    "part_derating_thermal", "switching_converter_layout", "analog_stability_sensing",
+    "esd_exposed_ports", "clock_oscillator", "controlled_impedance_diffpair",
+    "return_path_reference", "insulation_creepage", "rf_antenna", "mechanical_fit",
+    "test_bringup", "dfm_dfa_fab_capability",
+)
+PLACEHOLDER_RE = re.compile(r"\b(VERIFY_\w*|TBD|TODO|PLACEHOLDER|UNKNOWN|XXX+)\b", re.IGNORECASE)
+F = pcbmod.finding
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+class Check:
+    def __init__(self, root: Path, stage: int):
+        self.root, self.stage = root, stage
+        self.findings: list[dict[str, str]] = []
+        self.files: dict[str, str | None] = {}
+        self.profile: dict = {}
 
+    def fail(self, fid: str, msg: str) -> None:
+        self.findings.append(F("FAIL", fid, msg))
 
-def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True)
+    def track(self, key: str) -> None:
+        self.files[key] = gate.hash_entry(self.root, key)
 
+    def need(self, name: str | None, what: str) -> Path:
+        if not name:
+            raise RuntimeError(f"kicad-verif.json does not declare {what}")
+        path = (self.root / name).resolve()
+        if not path.is_relative_to(self.root) or not path.is_file() or not path.stat().st_size:
+            raise RuntimeError(f"{what} missing, empty or outside the project: {name}")
+        self.track(path.relative_to(self.root).as_posix())
+        return path
 
-def check_bom_placeholders(bom_path: Path) -> list[str]:
-    if not bom_path.exists():
-        return [f"BOM file not found: {bom_path}"]
-    failures = []
-    for idx, line in enumerate(bom_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-        m = BOM_PLACEHOLDER_RE.search(line)
-        if m:
-            failures.append(f"BOM line {idx} contains unresolved placeholder '{m.group(0)}'")
-    return failures
+    def cli(self, *args: str) -> None:
+        exe = os.environ.get("KICAD_CLI") or shutil.which("kicad-cli")
+        if not exe:
+            raise RuntimeError("kicad-cli not found (set KICAD_CLI)")
+        res = subprocess.run([exe, *args], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"kicad-cli {' '.join(args[:3])} exited {res.returncode}: {res.stderr.strip()[-400:]}")
 
+    # ---------------------------------------------------------------- inputs
+    def sheets(self, sch: Path) -> None:
+        for name in re.findall(r'\(property "Sheetfile" "([^"]+)"', sch.read_text(encoding="utf-8")):
+            sub = self.need(os.path.relpath(sch.parent / name, self.root), "hierarchical sheet")
+            self.sheets(sub)
 
-def check_erc(sch_path: Path) -> list[str]:
-    if not shutil.which("kicad-cli"):
-        return ["kicad-cli not found in PATH"]
-    with tempfile.TemporaryDirectory() as td:
-        out_json = Path(td) / "erc.json"
-        res = run_cmd(["kicad-cli", "sch", "erc", "--format", "json", "--output", str(out_json), str(sch_path)])
-        if not out_json.exists():
-            return [f"kicad-cli sch erc failed to produce JSON: {res.stderr.strip()}"]
-        data = json.loads(out_json.read_text(encoding="utf-8"))
-        failures = []
-        for sheet in data.get("sheets", []):
-            for v in sheet.get("violations", []):
-                sev = v.get("severity", "error")
-                if sev in ("error", "warning"):
-                    failures.append(f"ERC [{sev}] {v.get('type')}: {v.get('description')}")
-        return failures
+    def schematic(self) -> Path:
+        sch = self.need(self.profile.get("schematic"), "schematic")
+        self.sheets(sch)
+        return sch
 
-
-def check_drc(pcb_path: Path, stage: int, sch_path: Path | None = None) -> list[str]:
-    if not shutil.which("kicad-cli"):
-        return ["kicad-cli not found in PATH"]
-    failures: list[str] = []
-
-    # Stage 4: Prove schematic netlist is actually exportable before trusting --schematic-parity
-    if stage >= 4:
-        if not sch_path or not sch_path.exists():
-            return ["Stage 4 requires --sch <board>.kicad_sch to guarantee --schematic-parity actually executes"]
+    def netlist(self, sch: Path) -> tuple[dict, dict]:
         with tempfile.TemporaryDirectory() as td:
-            net_out = Path(td) / "check.net"
-            net_res = run_cmd(["kicad-cli", "sch", "export", "netlist", "--output", str(net_out), str(sch_path)])
-            if net_res.returncode != 0 or not net_out.exists() or net_out.stat().st_size == 0:
-                return [f"Stage 4 schematic netlist export failed; parity cannot be trusted: {net_res.stderr.strip()}"]
+            out = Path(td) / "n.net"
+            self.cli("sch", "export", "netlist", "-o", str(out), str(sch))
+            root = pcbmod.parse_sexpr(out.read_text(encoding="utf-8"))[0]
+        comps = {}
+        for c in pcbmod.children(pcbmod.child(root, "components") or ["x"], "comp"):
+            props = {pcbmod.value(p, "name") for p in pcbmod.children(c, "property")}
+            comps[pcbmod.value(c, "ref")] = {"footprint": pcbmod.value(c, "footprint"), "props": props}
+        pins = {}
+        for n in pcbmod.children(pcbmod.child(root, "nets") or ["x"], "net"):
+            for node in pcbmod.children(n, "node"):
+                pins[(pcbmod.value(node, "ref"), pcbmod.value(node, "pin"))] = pcbmod.value(n, "name")
+        if not comps:
+            raise RuntimeError("schematic netlist has no components")
+        return comps, pins
 
-    with tempfile.TemporaryDirectory() as td:
-        out_json = Path(td) / "drc.json"
-        cmd = ["kicad-cli", "pcb", "drc", "--format", "json", "--output", str(out_json)]
-        if stage >= 4:
-            cmd.append("--schematic-parity")
-        cmd.append(str(pcb_path))
-        res = run_cmd(cmd)
-        if not out_json.exists():
-            return [f"kicad-cli pcb drc failed to produce JSON: {res.stderr.strip()}"]
+    def netlist_vs_board(self, comps: dict, pins: dict, board: dict) -> None:
+        """Independent parity proof: does not rely on KiCad finding the schematic by file name."""
+        pad_nets: dict[tuple[str, str], set[str]] = {}
+        for p in board["pads"]:
+            pad_nets.setdefault((p["ref"], p["num"]), set()).add(p["net"])
+        for ref, c in comps.items():
+            if "exclude_from_board" in c["props"]:
+                continue
+            fp = board["footprints"].get(ref)
+            if not fp:
+                self.fail(f"netlist:missing:{ref}", f"{ref} is in the schematic but not on the board")
+            elif c["footprint"] and c["footprint"].split(":")[-1] != fp["name"].split(":")[-1]:
+                self.fail(f"netlist:footprint:{ref}", f"{ref} footprint {fp['name']} != schematic {c['footprint']}")
+        for (ref, pin), net in pins.items():
+            if ref not in board["footprints"]:
+                continue
+            got = pad_nets.get((ref, pin))
+            if got is None:
+                self.fail(f"netlist:nopad:{ref}.{pin}", f"{ref} has no pad {pin}")
+            elif got != {net} and not (net.startswith("unconnected-") and got == {""}):
+                self.fail(f"netlist:net:{ref}.{pin}", f"{ref}.{pin} board net {sorted(got)} != schematic '{net}'")
 
-        if stage >= 4 and ("could not" in res.stderr.lower() or "unable to" in res.stderr.lower()):
-            failures.append(f"kicad-cli stderr indicates schematic parity did not run: {res.stderr.strip()}")
+    # ---------------------------------------------------------------- checks
+    def bom(self, name: str | None, comps: dict) -> None:
+        path = self.need(name, "BOM")
+        cfg = self.profile.get("bom_columns", {})
+        ref_col, required = cfg.get("reference", "Reference"), cfg.get("required", ["MPN"])
+        with path.open(encoding="utf-8-sig", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        listed: set[str] = set()
+        for i, row in enumerate(rows, 2):
+            if ref_col not in row or any(c not in row for c in required):
+                raise RuntimeError(f"BOM needs columns {[ref_col, *required]} (see bom_columns)")
+            listed.update(r for r in re.split(r"[,\s]+", row[ref_col] or "") if r)
+            for col in required:
+                if not (row[col] or "").strip():
+                    self.fail(f"bom:empty:{i}", f"BOM line {i}: '{col}' is empty")
+            hit = PLACEHOLDER_RE.search(" ".join(str(v) for v in row.values()))
+            if hit:
+                self.fail(f"bom:placeholder:{i}", f"BOM line {i}: placeholder '{hit.group(0)}'")
+        wanted = {r for r, c in comps.items() if "exclude_from_bom" not in c["props"] and "dnp" not in c["props"]}
+        for ref in sorted(wanted - listed):
+            self.fail(f"bom:missing:{ref}", f"{ref} is not covered by the BOM (list every reference, no ranges)")
+        for ref in sorted(listed - set(comps)):
+            self.fail(f"bom:extra:{ref}", f"BOM lists {ref} which is not in the schematic")
 
-        data = json.loads(out_json.read_text(encoding="utf-8"))
-        blockers = PLACEMENT_BLOCKERS if stage == 2 else (ROUTING_BLOCKERS if stage == 3 else PARITY_BLOCKERS)
-
-        for v in data.get("violations", []):
-            vtype = v.get("type", "")
-            sev = v.get("severity", "")
-            if vtype in blockers or sev == "error":
-                failures.append(f"DRC [{sev}] {vtype}: {v.get('description')}")
-
-        if stage >= 3:
-            unconnected = data.get("unconnected_items", [])
-            if unconnected:
-                failures.append(f"DRC unconnected_items: {len(unconnected)} pads still unconnected")
-
-        if stage >= 4:
-            if "schematic_parity" not in data:
-                failures.append("DRC JSON missing 'schematic_parity' key")
+    def kicad_report(self, kind: str, target: Path, parity: bool = False, allow_unconnected: bool = False) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "r.json"
+            if kind == "erc":
+                self.cli("sch", "erc", "--format", "json", "--severity-all", "-o", str(out), str(target))
             else:
-                for p in data.get("schematic_parity", []):
-                    failures.append(f"DRC schematic_parity [{p.get('type')}]: {p.get('description')}")
+                extra = ["--schematic-parity"] if parity else []
+                self.cli("pcb", "drc", "--format", "json", "--severity-all", "--all-track-errors",
+                         "--refill-zones", *extra, "-o", str(out), str(target))
+            data = json.loads(out.read_text(encoding="utf-8"))
+        keys = ("sheets",) if kind == "erc" else ("violations", "unconnected_items", "schematic_parity")
+        if any(k not in data for k in keys):
+            raise RuntimeError(f"unexpected {kind} report shape; refusing to treat it as clean")
+        if kind == "erc":
+            items = [v for s in data["sheets"] for v in s.get("violations", [])]
+        else:
+            items = data["violations"] + (data["schematic_parity"] if parity else [])
+        for v in items:
+            sev = "FAIL" if v.get("severity") == "error" and not v.get("excluded") else "WARN"
+            self.findings.append(F(sev, f"{kind}:{v.get('type')}", v.get("description", "")))
+        if kind == "drc" and not allow_unconnected and data["unconnected_items"]:
+            self.fail("drc:unconnected_items", f"{len(data['unconnected_items'])} unconnected item(s)")
+        for ig in data.get("ignored_checks", []):
+            self.findings.append(F("WARN", f"ignored:{ig.get('key')}", f"{kind} check disabled: {ig.get('description')}"))
 
-        return failures
+    def apply_waivers(self) -> list[dict]:
+        waivers = []
+        for s in range(self.stage + 1):
+            path = self.root / "waivers" / f"stage-{s}.json"
+            if path.is_file():
+                waivers += json.loads(path.read_text(encoding="utf-8"))
+        self.track(f"waivers/stage-{self.stage}.json")
+        for w in waivers:
+            if not w.get("id") or not str(w.get("reason", "")).strip() or not str(w.get("approved_by", "")).strip():
+                self.fail("waiver:incomplete", f"waiver needs id, reason, approved_by: {w}")
+        for f in self.findings:
+            if f["severity"] == "WARN":
+                hit = next((w for w in waivers if fnmatchcase(f["id"], w.get("id", ""))), None)
+                if hit:
+                    f["severity"] = "WAIVED"
+                    f["message"] += f" — waived: {hit.get('reason')}"
+        return self.findings
+
+    # ---------------------------------------------------------------- stages
+    def run(self) -> None:
+        if self.stage:
+            errors = gate.chain_errors(self.root, self.stage - 1)
+            if errors:
+                raise RuntimeError(f"previous gate invalid: {errors[0]}")
+        profile_path = self.need("kicad-verif.json", "board profile")
+        self.profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        pro = self.profile.get("project")
+        getattr(self, f"stage{self.stage}")(pro)
+
+    def stage0(self, pro: str | None) -> None:
+        self.need(self.profile.get("requirements"), "requirements document")
+        risks = self.profile.get("risks", {})
+        for key in RISKS:
+            r = risks.get(key, {})
+            if not isinstance(r.get("applies"), bool) or not str(r.get("note", "")).strip():
+                self.fail(f"risk:{key}", f"decide risks.{key}: applies true/false plus a note (limits or why not)")
+        if not self.profile.get("ground_nets"):
+            self.fail("profile:ground_nets", "declare ground_nets (reference net names)")
+
+    def stage1(self, pro: str | None) -> None:
+        self.need(pro, "project (.kicad_pro)")
+        self.files.pop(pro, None)
+        self.track(f"{pro}#erc")
+        sch = self.schematic()
+        self.kicad_report("erc", sch)
+        comps, _ = self.netlist(sch)
+        self.bom(self.profile.get("bom"), comps)
+
+    def board_inputs(self) -> tuple[Path, Path, dict]:
+        sch = self.schematic()
+        pcb = self.need(self.profile.get("pcb"), "pcb")
+        return sch, pcb, pcbmod.load_board(pcb)
+
+    def stage2(self, pro: str | None) -> None:
+        self.need(pro, "project (.kicad_pro)")
+        self.files.pop(pro, None)
+        self.track(f"{pro}#board")
+        self.track(str(Path(pro).with_suffix(".kicad_dru")))
+        sch, pcb, board = self.board_inputs()
+        # The PCB itself keeps changing during routing; stage 2 locks its placement manifest instead.
+        self.files.pop(pcb.relative_to(self.root).as_posix(), None)
+        comps, pins = self.netlist(sch)
+        self.netlist_vs_board(comps, pins, board)
+        self.kicad_report("drc", pcb, allow_unconnected=True)
+        self.findings += pcbmod.placement_checks(board, self.profile)
+        manifest = self.root / gate.STATE / "stage-2-placement.json"
+        manifest.write_text(json.dumps(board["manifest"], indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        self.track(f"{gate.STATE}/{manifest.name}")
+
+    def stage3(self, pro: str | None, parity: bool = False) -> tuple[dict, Path]:
+        self.need(pro, "project (.kicad_pro)")
+        self.files.pop(pro, None)  # GUI rewrites cosmetic keys; hash only what affects checks
+        self.track(f"{pro}#board,net_settings,erc")
+        dru = str(Path(pro).with_suffix(".kicad_dru"))
+        self.track(dru)
+        sch, pcb, board = self.board_inputs()
+        if parity and (sch.with_suffix("") != pcb.with_suffix("") or Path(pro).stem != pcb.stem):
+            self.fail("parity:names", "KiCad parity needs .kicad_sch/.kicad_pcb/.kicad_pro with the same name and folder")
+        comps, pins = self.netlist(sch)
+        self.netlist_vs_board(comps, pins, board)
+        self.kicad_report("drc", pcb, parity=parity)
+        self.findings += pcbmod.routing_checks(board, self.profile)
+        locked = self.root / gate.STATE / "stage-2-placement.json"
+        if json.loads(locked.read_text(encoding="utf-8")) != json.loads(json.dumps(board["manifest"])):
+            self.fail("placement:drift", "outline/keepouts/footprints differ from the locked stage 2 manifest")
+        report = self.root / gate.STATE / f"audit_stage_{self.stage}_pcb.md"
+        report.write_text(pcbmod.metrics_report(pcb, board, self.findings), encoding="utf-8")
+        return comps, pcb
+
+    def stage4(self, pro: str | None) -> None:
+        comps, pcb = self.stage3(pro, parity=True)
+        release = self.profile.get("release", {})
+        self.bom(release.get("bom") or self.profile.get("bom"), comps)
+        if release.get("assembly", False):
+            self.need(release.get("cpl"), "placement (CPL) file")
+        fab = self.root / gate.STATE / "fab"  # owned by this tool; never a user folder
+        shutil.rmtree(fab, ignore_errors=True)
+        fab.mkdir()
+        self.cli("pcb", "export", "gerbers", "--check-zones", "-o", f"{fab}/", str(pcb))
+        self.cli("pcb", "export", "drill", "-o", f"{fab}/", str(pcb))
+        outputs = sorted(p for p in fab.iterdir() if p.is_file())
+        if not outputs:
+            self.fail("release:fab", "no fabrication outputs were generated")
+        for p in outputs:
+            self.track(f"{gate.STATE}/fab/{p.name}")
+        for name in release.get("extra_files", []):
+            self.need(name, "release file")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Deterministic CI verification runner for kicad-verif")
-    parser.add_argument("--stage", type=int, required=True, choices=[1, 2, 3, 4])
-    parser.add_argument("--sch", help="Path to .kicad_sch (required for stages 1 and 4)")
-    parser.add_argument("--pcb", help="Path to .kicad_pcb (required for stages 2-4)")
-    parser.add_argument("--bom", help="Optional path to BOM CSV (checks for unresolved placeholders)")
-    parser.add_argument("--profile", help="Optional board profile JSON for audit_pcb.py")
-    parser.add_argument("--dir", help="PCB project directory (required with --check-prev-gate)")
-    parser.add_argument("--check-prev-gate", action="store_true", help="Verify stage N-1 gate is locked")
-    parser.add_argument("--out-json", help="Write CI verification report JSON (required by gate_check.py lock)")
-    args = parser.parse_args()
-
-    script_dir = Path(__file__).resolve().parent
-    all_failures: list[str] = []
-    hashed_files: dict[str, str] = {}
-
-    if args.check_prev_gate:
-        if not args.dir:
-            print("[ERROR] --check-prev-gate requires --dir <pcb_dir>", file=sys.stderr)
-            return 2
-        res = run_cmd([sys.executable, str(script_dir / "gate_check.py"), "verify", "--dir", args.dir, "--stage", str(args.stage - 1)])
-        if res.returncode != 0:
-            all_failures.append(f"Previous stage gate failed:\n{res.stderr.strip()}")
-
-    if args.bom:
-        bom_path = Path(args.bom).resolve()
-        all_failures.extend(check_bom_placeholders(bom_path))
-        if bom_path.exists():
-            hashed_files[str(bom_path)] = sha256_file(bom_path)
-
-    if args.stage == 1:
-        if not args.sch:
-            print("[ERROR] --sch is required for Stage 1", file=sys.stderr)
-            return 2
-        sch_path = Path(args.sch).resolve()
-        hashed_files[str(sch_path)] = sha256_file(sch_path)
-        all_failures.extend(check_erc(sch_path))
-    else:
-        if not args.pcb:
-            print(f"[ERROR] --pcb is required for Stage {args.stage}", file=sys.stderr)
-            return 2
-        pcb_path = Path(args.pcb).resolve()
-        hashed_files[str(pcb_path)] = sha256_file(pcb_path)
-        sch_path = Path(args.sch).resolve() if args.sch else None
-        if sch_path and sch_path.exists():
-            hashed_files[str(sch_path)] = sha256_file(sch_path)
-
-        all_failures.extend(check_drc(pcb_path, args.stage, sch_path=sch_path))
-
-        if args.stage == 2 and args.dir:
-            manifest_path = Path(args.dir).resolve() / ".kicad-verif" / "stage-2-placement.json"
-            res = run_cmd([sys.executable, str(script_dir / "audit_pcb.py"), str(pcb_path), "--export-placement", str(manifest_path)])
-            if res.returncode != 0:
-                all_failures.append(f"Failed to export Stage 2 placement manifest: {res.stderr.strip()}")
-            elif manifest_path.exists():
-                hashed_files[str(manifest_path)] = sha256_file(manifest_path)
-
-        if args.stage >= 3:
-            audit_cmd = [sys.executable, str(script_dir / "audit_pcb.py"), str(pcb_path), "--strict"]
-            if args.profile:
-                audit_cmd.extend(["--profile", args.profile])
-            if args.dir:
-                manifest_path = Path(args.dir).resolve() / ".kicad-verif" / "stage-2-placement.json"
-                if manifest_path.exists():
-                    audit_cmd.extend(["--verify-placement", str(manifest_path)])
-            res = run_cmd(audit_cmd)
-            if res.returncode != 0:
-                all_failures.append(f"audit_pcb.py --strict failed:\n{res.stderr.strip()}")
-
-    status = "PASS" if not all_failures else "FAIL"
-    report = {
-        "stage": args.stage,
-        "status": status,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "file_hashes": hashed_files,
-        "failures": all_failures,
-    }
-    if args.out_json:
-        out_p = Path(args.out_json).resolve()
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
-    if all_failures:
-        print(f"[CI FAIL] Stage {args.stage} failed with {len(all_failures)} issue(s):", file=sys.stderr)
-        for f in all_failures:
-            print(f"  - {f}", file=sys.stderr)
-        return 1
-
-    print(f"[CI PASS] Stage {args.stage} passed all deterministic checks.")
-    return 0
+    ap = argparse.ArgumentParser(description="kicad-verif deterministic stage checks")
+    ap.add_argument("--dir", type=Path, required=True, help="project directory containing kicad-verif.json")
+    ap.add_argument("--stage", type=int, required=True, choices=range(5))
+    args = ap.parse_args()
+    root = args.dir.resolve()
+    (root / gate.STATE).mkdir(parents=True, exist_ok=True)
+    check = Check(root, args.stage)
+    try:
+        check.run()
+    except Exception as exc:  # fail closed
+        check.fail("ci:error", f"{type(exc).__name__}: {exc}")
+    findings = check.apply_waivers()
+    status = "FAIL" if any(f["severity"] in ("FAIL", "WARN") for f in findings) else "PASS"
+    report = {"stage": args.stage, "status": status, "timestamp": datetime.now(timezone.utc).isoformat(),
+              "inputs_digest": gate.digest(check.files), "files": check.files, "findings": findings}
+    out = gate.ci_path(root, args.stage)
+    out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    shown = [f for f in findings if f["severity"] != "WAIVED"]
+    for f in shown[:60]:
+        print(f"  [{f['severity']}] {f['id']}: {f['message']}")
+    if len(shown) > 60:
+        print(f"  ... {len(shown) - 60} more in {out}")
+    print(f"[CI {status}] stage {args.stage} — INPUTS: {report['inputs_digest']}")
+    return 0 if status == "PASS" else 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

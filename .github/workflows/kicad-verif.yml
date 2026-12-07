@@ -1,4 +1,4 @@
-name: KiCad Hardware Verification (kicad-verif)
+name: kicad-verif tests
 
 on:
   push:
@@ -6,25 +6,11 @@ on:
   pull_request:
 
 jobs:
-  verify-scripts:
+  tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Compile-check kicad-verif scripts
-        run: |
-          python3 -m py_compile scripts/gate_check.py scripts/audit_pcb.py scripts/ci_verify.py
-
-  # Example hardware CI job (enable in your KiCad PCB repository):
-  # kicad-drc-and-audit:
-  #   runs-on: ubuntu-latest
-  #   container:
-  #     image: kicad/kicad:9.0
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - name: Run Stage 1 ERC
-  #       run: python3 kicad-verif/scripts/ci_verify.py --stage 1 --sch hardware/board.kicad_sch
-  #     - name: Run Stage 4 DRC (--schematic-parity) & Physical Audit
-  #       run: python3 kicad-verif/scripts/ci_verify.py --stage 4 --pcb hardware/board.kicad_pcb --dir hardware --check-prev-gate
+      - run: python3 -m unittest discover -s tests -v

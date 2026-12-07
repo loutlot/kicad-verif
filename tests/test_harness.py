@@ -1,0 +1,114 @@
+"""Regression tests. No KiCad needed: kicad-cli is replaced by a failing stub where relevant."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import audit_pcb  # noqa: E402
+import ci_verify  # noqa: E402
+
+
+def board(zone_fill_layer="F.Cu", via_x=20.0, pad_x=0.0):
+    return f'''(kicad_pcb
+ (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+ (footprint "lib:R" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+  (pad "1" smd rect (at {pad_x} 0) (size 1 1) (layers "F.Cu") (net "GND")))
+ (via (at {via_x} 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND"))
+ (zone (net "GND") (layers "F.Cu") (fill yes) (filled_polygon (layer "{zone_fill_layer}") (pts)))
+)'''
+
+
+class PcbTests(unittest.TestCase):
+    def load(self, text):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "b.kicad_pcb"
+            path.write_text(text)
+            return audit_pcb.load_board(path)
+
+    def ids(self, text, profile=None):
+        found = audit_pcb.routing_checks(self.load(text), {"ground_nets": ["GND"], **(profile or {})})
+        return {f["id"]: f["severity"] for f in found}
+
+    def test_truncated_file_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.load(board()[:-3])
+
+    def test_pour_is_judged_by_filled_layer(self):
+        ids = self.ids(board(zone_fill_layer="B.Cu"))
+        self.assertIn("pour_missing:F.Cu", ids)
+        self.assertNotIn("pour_missing:B.Cu", ids)
+
+    def test_via_in_pad_follows_process_policy(self):
+        self.assertEqual(self.ids(board(via_x=10))["via_in_pad:R1.1"], "FAIL")
+        self.assertNotIn("via_in_pad:R1.1", self.ids(board(via_x=10), {"via_in_pad": "allow_filled_capped"}))
+
+    def test_unknown_net_rule_does_not_silently_pass(self):
+        self.assertIn("net_rule:NOPE", self.ids(board(), {"net_rules": {"NOPE": {"max_vias": 0}}}))
+
+    def test_pad_geometry_change_is_placement_drift(self):
+        self.assertNotEqual(self.load(board())["manifest"], self.load(board(pad_x=0.2))["manifest"])
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        profile = {"requirements": "requirements.md", "ground_nets": ["GND"],
+                   "risks": {k: {"applies": False, "note": "n/a"} for k in ci_verify.RISKS},
+                   "project": "b.kicad_pro", "schematic": "b.kicad_sch", "bom": "bom.csv"}
+        (self.root / "kicad-verif.json").write_text(json.dumps(profile))
+        (self.root / "requirements.md").write_text("limits")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_script(self, script, *args, env=None):
+        return subprocess.run([sys.executable, str(SCRIPTS / script), *args, "--dir", str(self.root)],
+                              capture_output=True, text=True, env={**os.environ, **(env or {})})
+
+    def ci(self, stage, env=None):
+        res = self.run_script("ci_verify.py", "--stage", str(stage), env=env)
+        report = json.loads((self.root / f".kicad-verif/ci_stage_{stage}.json").read_text())
+        return res.returncode, report
+
+    def lock(self, text):
+        (self.root / "audit.md").write_text(text)
+        return self.run_script("gate_check.py", "lock", "--stage", "0", "--auditor", "peer",
+                               "--audit", "audit.md").returncode
+
+    def test_lock_needs_ci_and_bound_verdict(self):
+        self.assertEqual(self.lock("VERDICT: GO\n"), 1)  # no CI run
+        code, report = self.ci(0)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.lock("VERDICT: GO\n"), 1)  # not bound to inputs
+        good = f"INPUTS: {report['inputs_digest']}\nVERDICT: GO\n"
+        self.assertEqual(self.lock(good), 0)
+        self.ci(0)  # re-running CI keeps the gate valid
+        self.assertEqual(self.run_script("gate_check.py", "verify", "--stage", "0").returncode, 0)
+        (self.root / "requirements.md").write_text("changed")
+        self.assertEqual(self.run_script("gate_check.py", "verify", "--stage", "0").returncode, 1)
+        self.assertIn("modified", self.run_script("gate_check.py", "status").stdout)
+
+    def test_stage_without_previous_gate_fails(self):
+        self.assertEqual(self.ci(1)[0], 1)
+
+    def test_tool_error_fails_closed(self):
+        _, report = self.ci(0)
+        self.lock(f"INPUTS: {report['inputs_digest']}\nVERDICT: GO\n")
+        (self.root / "b.kicad_pro").write_text("{}")
+        (self.root / "b.kicad_sch").write_text("(kicad_sch)")
+        stub = self.root / "stub"
+        stub.write_text("#!/bin/sh\nexit 9\n")
+        stub.chmod(0o755)
+        code, report = self.ci(1, env={"KICAD_CLI": str(stub)})
+        self.assertEqual((code, report["status"]), (1, "FAIL"))
+        self.assertIn("exited 9", json.dumps(report))
+
+
+if __name__ == "__main__":
+    unittest.main()

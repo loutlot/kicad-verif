@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-gate_check.py — Hash-locked, parent-chained stage gate enforcement for kicad-verif.
+gate_check.py — Hash-locked, parent-chained stage gates.
 
-Prevents an AI agent from advancing from Stage N to Stage N+1 without:
-  1. Stage-appropriate required artifacts (no locking unrelated empty files).
-  2. A valid, passing CI report JSON from ci_verify.py (Stages 1-4) bound to the exact file hashes.
-  3. An independent auditor name (rejects 'self', 'none', etc.) with explicit GO verdict.
-  4. Parent-gate hash chaining: re-locking an upstream stage automatically invalidates downstream gates.
+A gate can be locked only from:
+  1. the PASS report that ci_verify.py wrote for that stage (it decides which files are covered), and
+  2. an auditor report containing `INPUTS: <digest of that CI run>` and ending in `VERDICT: GO`.
+
+This is a guard against mistakes and skipped steps, not against a hostile agent: the auditor
+name and JSON files are not signed. For enforcement, re-run ci_verify.py in CI you control.
 """
 
 from __future__ import annotations
@@ -18,244 +19,146 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-GATE_DIR_NAME = ".kicad-verif"
-FORBIDDEN_AUDITORS = {"", "self", "none", "auto", "me", "agent"}
-
-# Required file suffixes per stage (at least one matching file must be locked)
-STAGE_REQUIRED_SUFFIXES: dict[int, tuple[str, ...]] = {
-    0: (".md",),
-    1: (".kicad_sch",),
-    2: (".json",),  # Normalized Stage 2 placement manifest (stage-2-placement.json)
-    3: (".kicad_pcb",),
-    4: (".kicad_pcb",),
-}
+STATE = ".kicad-verif"
+NOT_INDEPENDENT = {"", "self", "none", "auto", "me", "agent"}
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
-def gate_file_path(pcb_dir: Path, stage: int) -> Path:
-    return pcb_dir / GATE_DIR_NAME / f"stage-{stage}-gate.json"
+def hash_entry(root: Path, key: str) -> str | None:
+    """key is a relative path, or `path#a,b` to hash only those top-level JSON keys. None = absent."""
+    name, _, subset = key.partition("#")
+    path = root / name
+    if not path.is_file():
+        return None
+    if subset:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return sha256(json.dumps({k: data.get(k) for k in subset.split(",")}, sort_keys=True).encode())
+    return sha256(path.read_bytes())
+
+
+def digest(files: dict[str, str | None]) -> str:
+    return sha256(json.dumps(files, sort_keys=True).encode())
+
+
+def ci_path(root: Path, stage: int) -> Path:
+    return root / STATE / f"ci_stage_{stage}.json"
+
+
+def gate_path(root: Path, stage: int) -> Path:
+    return root / STATE / f"stage-{stage}-gate.json"
+
+
+def changed(root: Path, files: dict[str, str | None]) -> list[str]:
+    return [k for k, h in files.items() if hash_entry(root, k) != h]
+
+
+def chain_errors(root: Path, stage: int) -> list[str]:
+    """Validate gates 0..stage. Used by both `verify` and `status`."""
+    for s in range(stage + 1):
+        gp = gate_path(root, s)
+        if not gp.is_file():
+            return [f"stage {s}: not locked"]
+        try:
+            gate = json.loads(gp.read_text(encoding="utf-8"))
+            if gate["stage"] != s or not gate["files"]:
+                return [f"stage {s}: malformed gate"]
+            if s and hash_entry(root, f"{STATE}/stage-{s - 1}-gate.json") != gate["parent"]:
+                return [f"stage {s}: stage {s - 1} was re-locked afterwards; re-audit stage {s}"]
+            for key in ("ci_report", "audit_report"):
+                if hash_entry(root, gate[key]["path"]) != gate[key]["sha256"]:
+                    return [f"stage {s}: {key} changed or missing"]
+            modified = changed(root, gate["files"])
+            if modified:
+                return [f"stage {s}: modified after audit: {', '.join(modified)}"]
+        except (ValueError, KeyError, TypeError) as exc:
+            return [f"stage {s}: unreadable gate ({exc})"]
+    return []
 
 
 def cmd_lock(args: argparse.Namespace) -> int:
-    pcb_dir = Path(args.dir).resolve()
-    if args.verdict.upper() != "GO":
-        print(f"[BLOCKED] Cannot lock Stage {args.stage}: verdict is '{args.verdict}' (must be 'GO').", file=sys.stderr)
+    root = args.dir.resolve()
+
+    def block(msg: str) -> int:
+        print(f"[BLOCKED] stage {args.stage}: {msg}", file=sys.stderr)
         return 1
 
-    if args.auditor.strip().lower() in FORBIDDEN_AUDITORS:
-        print(
-            f"[BLOCKED] Invalid auditor '{args.auditor}'. Stage gates require an independent auditor (not self).",
-            file=sys.stderr,
-        )
-        return 1
+    if args.auditor.strip().lower() in NOT_INDEPENDENT:
+        return block(f"'{args.auditor}' is not an independent auditor")
+    if args.stage:
+        errors = chain_errors(root, args.stage - 1)
+        if errors:
+            return block(errors[0])
+    report_file = ci_path(root, args.stage)
+    if not report_file.is_file():
+        return block("run ci_verify.py first")
+    report = json.loads(report_file.read_text(encoding="utf-8"))
+    if report.get("stage") != args.stage or report.get("status") != "PASS" or not report.get("files"):
+        return block("CI report is not a PASS for this stage")
+    modified = changed(root, report["files"])
+    if modified:
+        return block(f"changed since CI ran: {', '.join(modified)}")
+    audit = (root / args.audit).resolve()
+    if not audit.is_file() or not audit.is_relative_to(root):
+        return block("--audit must be a report file inside the project directory")
+    lines = [l.strip() for l in audit.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if not lines or lines[-1] != "VERDICT: GO":
+        return block("audit report does not end with 'VERDICT: GO'")
+    if f"INPUTS: {report['inputs_digest']}" not in lines:
+        return block(f"audit report is not bound to this CI run (needs 'INPUTS: {report['inputs_digest']}')")
 
-    parent_gate_hash: str | None = None
-    if args.stage > 0:
-        for prev in range(args.stage):
-            if not verify_single_stage(pcb_dir, prev, quiet=False):
-                print(
-                    f"[BLOCKED] Cannot lock Stage {args.stage}: upstream Stage {prev} is not valid/locked.",
-                    file=sys.stderr,
-                )
-                return 1
-        parent_gate_hash = sha256_file(gate_file_path(pcb_dir, args.stage - 1))
-
-    file_hashes: dict[str, str] = {}
-    for raw in args.files:
-        p = Path(raw)
-        if not p.is_absolute():
-            p = (pcb_dir / p).resolve()
-        if not p.exists():
-            print(f"[ERROR] File not found: {p}", file=sys.stderr)
-            return 1
-        rel = str(p.relative_to(pcb_dir)) if p.is_relative_to(pcb_dir) else str(p)
-        file_hashes[rel] = sha256_file(p)
-
-    req_suffixes = STAGE_REQUIRED_SUFFIXES[args.stage]
-    if not any(any(rel.endswith(suf) for suf in req_suffixes) for rel in file_hashes):
-        print(
-            f"[BLOCKED] Stage {args.stage} requires at least one file ending in {req_suffixes}; got {list(file_hashes.keys())}",
-            file=sys.stderr,
-        )
-        return 1
-
-    ci_report_hash: str | None = None
-    if args.stage >= 1:
-        if not args.ci_report:
-            print(
-                f"[BLOCKED] Stage {args.stage} requires --ci-report <ci_stage_{args.stage}.json> from ci_verify.py.",
-                file=sys.stderr,
-            )
-            return 1
-        ci_path = Path(args.ci_report).resolve()
-        if not ci_path.exists():
-            print(f"[BLOCKED] CI report not found: {ci_path}", file=sys.stderr)
-            return 1
-        ci_data = json.loads(ci_path.read_text(encoding="utf-8"))
-        if ci_data.get("stage") != args.stage or ci_data.get("status") != "PASS":
-            print(
-                f"[BLOCKED] CI report is not a PASS for Stage {args.stage} "
-                f"(stage={ci_data.get('stage')}, status={ci_data.get('status')}).",
-                file=sys.stderr,
-            )
-            return 1
-        # Verify CI report hashes match current files on disk
-        for ci_file, ci_hash in ci_data.get("file_hashes", {}).items():
-            p = Path(ci_file)
-            if not p.exists() or sha256_file(p) != ci_hash:
-                print(
-                    f"[BLOCKED] File '{ci_file}' changed since CI report was generated. Re-run ci_verify.py.",
-                    file=sys.stderr,
-                )
-                return 1
-        ci_report_hash = sha256_file(ci_path)
-
-    record = {
+    audit_rel = audit.relative_to(root).as_posix()
+    # Snapshot the report so that re-running CI later does not by itself break the gate.
+    snapshot = root / STATE / f"gate_ci_stage_{args.stage}.json"
+    snapshot.write_bytes(report_file.read_bytes())
+    gate = {
         "stage": args.stage,
-        "verdict": "GO",
         "auditor": args.auditor.strip(),
         "locked_at": datetime.now(timezone.utc).isoformat(),
-        "parent_gate_hash": parent_gate_hash,
-        "ci_report_hash": ci_report_hash,
-        "notes": args.notes or "",
-        "files": file_hashes,
+        "parent": hash_entry(root, f"{STATE}/stage-{args.stage - 1}-gate.json") if args.stage else None,
+        "ci_report": {"path": f"{STATE}/{snapshot.name}", "sha256": sha256(snapshot.read_bytes())},
+        "audit_report": {"path": audit_rel, "sha256": sha256(audit.read_bytes())},
+        "files": report["files"],
     }
-
-    out_path = gate_file_path(pcb_dir, args.stage)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    print(f"[LOCKED] Stage {args.stage} locked by '{record['auditor']}' -> {out_path}")
+    gate_path(root, args.stage).write_text(json.dumps(gate, indent=2) + "\n", encoding="utf-8")
+    print(f"[LOCKED] stage {args.stage} ({len(gate['files'])} inputs, auditor: {gate['auditor']})")
     return 0
 
 
-def verify_single_stage(pcb_dir: Path, stage: int, quiet: bool = False) -> bool:
-    gp = gate_file_path(pcb_dir, stage)
-    if not gp.exists():
-        if not quiet:
-            print(f"[FAIL] Stage {stage}: gate file missing ({gp})", file=sys.stderr)
-        return False
-
-    try:
-        record = json.loads(gp.read_text(encoding="utf-8"))
-    except Exception as exc:
-        if not quiet:
-            print(f"[FAIL] Stage {stage}: invalid JSON ({exc})", file=sys.stderr)
-        return False
-
-    if record.get("stage") != stage:
-        if not quiet:
-            print(f"[FAIL] Stage {stage}: gate file stage mismatch ({record.get('stage')})", file=sys.stderr)
-        return False
-
-    if record.get("verdict") != "GO":
-        if not quiet:
-            print(f"[FAIL] Stage {stage}: verdict is '{record.get('verdict')}' (expected 'GO')", file=sys.stderr)
-        return False
-
-    if str(record.get("auditor", "")).strip().lower() in FORBIDDEN_AUDITORS:
-        if not quiet:
-            print(f"[FAIL] Stage {stage}: invalid auditor '{record.get('auditor')}'", file=sys.stderr)
-        return False
-
-    if stage >= 1 and not record.get("ci_report_hash"):
-        if not quiet:
-            print(f"[FAIL] Stage {stage}: missing ci_report_hash (CI verification not bound)", file=sys.stderr)
-        return False
-
-    if stage > 0:
-        parent_gp = gate_file_path(pcb_dir, stage - 1)
-        if not parent_gp.exists() or sha256_file(parent_gp) != record.get("parent_gate_hash"):
-            if not quiet:
-                print(
-                    f"[FAIL] Stage {stage}: upstream Stage {stage - 1} gate changed after Stage {stage} was locked! "
-                    f"Re-audit Stage {stage}.",
-                    file=sys.stderr,
-                )
-            return False
-
-    files = record.get("files", {})
-    if not files:
-        if not quiet:
-            print(f"[FAIL] Stage {stage}: no locked files recorded", file=sys.stderr)
-        return False
-
-    for rel, expected_hash in files.items():
-        p = Path(rel)
-        if not p.is_absolute():
-            p = (pcb_dir / p).resolve()
-        if not p.exists():
-            if not quiet:
-                print(f"[FAIL] Stage {stage}: locked file missing: {rel}", file=sys.stderr)
-            return False
-        if sha256_file(p) != expected_hash:
-            if not quiet:
-                print(
-                    f"[FAIL] Stage {stage}: file '{rel}' was modified after audit! "
-                    f"Re-audit Stage {stage} before proceeding.",
-                    file=sys.stderr,
-                )
-            return False
-
-    if not quiet:
-        print(f"[PASS] Stage {stage}: verified (auditor={record.get('auditor')}, files={len(files)})")
-    return True
-
-
 def cmd_verify(args: argparse.Namespace) -> int:
-    pcb_dir = Path(args.dir).resolve()
-    ok = True
-    for s in range(args.stage + 1):
-        if not verify_single_stage(pcb_dir, s, quiet=False):
-            ok = False
-    return 0 if ok else 1
+    errors = chain_errors(args.dir.resolve(), args.stage)
+    for e in errors:
+        print(f"[FAIL] {e}", file=sys.stderr)
+    if not errors:
+        print(f"[PASS] stages 0..{args.stage} verified")
+    return 1 if errors else 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    pcb_dir = Path(args.dir).resolve()
+    root = args.dir.resolve()
     for s in range(5):
-        gp = gate_file_path(pcb_dir, s)
-        if not gp.exists():
-            print(f"Stage {s}: NOT LOCKED")
-        else:
-            ok = verify_single_stage(pcb_dir, s, quiet=True)
-            state = "VALID" if ok else "INVALID (MODIFIED / UPSTREAM CHANGED)"
-            print(f"Stage {s}: {state}")
+        errors = chain_errors(root, s)
+        print(f"Stage {s}: {errors[0] if errors else 'VALID'}")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Hash-locked, parent-chained stage gate checker for kicad-verif")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_lock = sub.add_parser("lock", help="Lock a stage after CI pass + independent GO audit")
-    p_lock.add_argument("--dir", required=True, help="PCB project directory")
-    p_lock.add_argument("--stage", type=int, required=True, choices=[0, 1, 2, 3, 4])
-    p_lock.add_argument("--auditor", required=True, help="Independent auditor model/agent name (not 'self')")
-    p_lock.add_argument("--verdict", required=True, help="Audit verdict (must be GO to lock)")
-    p_lock.add_argument("--ci-report", help="Path to PASS JSON from ci_verify.py (required for Stages 1-4)")
-    p_lock.add_argument("--files", nargs="+", required=True, help="Files to hash-lock")
-    p_lock.add_argument("--notes", default="", help="Optional summary notes")
-    p_lock.set_defaults(func=cmd_lock)
-
-    p_verify = sub.add_parser("verify", help="Verify stages 0..N are locked, chained, and unmodified")
-    p_verify.add_argument("--dir", required=True, help="PCB project directory")
-    p_verify.add_argument("--stage", type=int, required=True, choices=[0, 1, 2, 3, 4])
-    p_verify.set_defaults(func=cmd_verify)
-
-    p_status = sub.add_parser("status", help="Show status of all stages 0..4")
-    p_status.add_argument("--dir", required=True, help="PCB project directory")
-    p_status.set_defaults(func=cmd_status)
-
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(description="kicad-verif stage gates")
+    sub = ap.add_subparsers(required=True)
+    for name, fn in (("lock", cmd_lock), ("verify", cmd_verify), ("status", cmd_status)):
+        p = sub.add_parser(name)
+        p.add_argument("--dir", type=Path, required=True)
+        if name != "status":
+            p.add_argument("--stage", type=int, required=True, choices=range(5))
+        if name == "lock":
+            p.add_argument("--auditor", required=True)
+            p.add_argument("--audit", required=True, help="auditor report (relative to --dir)")
+        p.set_defaults(func=fn)
+    args = ap.parse_args()
     return args.func(args)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

@@ -2,80 +2,50 @@
 
 [日本語](README.md) | **English**
 
-**Stage-gated verification harness and hierarchical skills for AI-assisted KiCad PCB & PCBA design** — inspired by Lauren Tan's [`pstack`](https://github.com/cursor/plugins/tree/main/pstack).
+A stage-gated verification harness (skills) for designing KiCad PCB / PCBA with AI agents, structured after [`pstack`](https://github.com/cursor/plugins/tree/main/pstack).
 
-AI coding agents can generate KiCad schematics, Python PCB layout scripts, and auto-routed boards in minutes — and silently ship reversed LEDs, over-voltaged `EN` pins, Via-in-Pad solder wicking, 15 mm backside `SW` detours, or unverified fixes. **`kicad-verif`** encodes real-world hardware failure modes into a **hierarchical skill harness with deterministic CI checks and SHA-256 hash-locked stage gates** so an agent cannot advance to the next design phase without mechanical proof and an independent adversarial audit.
+Each stage needs a **passing mechanical check** and an **independent audit verdict**. Changing a locked input invalidates the gate.
 
----
+## Ideas
 
-## Architecture
+- **No board-specific numbers in the skills.** Widths, distances and via counts go into each project's `kicad-verif.json`, derived from its requirements, parts and fab.
+- **FAIL cannot be waived:** violations of limits the board declared, and KiCad errors.
+- **WARN is fixed or waived with a recorded reason:** general best practice. Example: unused area on every copper layer gets a ground pour, unless antenna, capacitive sensing, isolation, impedance control or a dedicated power plane says otherwise (record it in `waivers/`).
+- **Fail closed:** tool errors, unexpected reports and missing files never count as a pass.
 
-```text
-kicad-verif/
-├─ plugin.json                         # Plugin manifest
-├─ skills/
-│  ├─ kicad-verif/
-│  │  ├─ SKILL.md                      # Front-door orchestrator & hard-gate state machine
-│  │  └─ playbooks/                    # Stage-by-stage execution playbooks
-│  │     ├─ stage-0-requirements.md    # Mechanical keepouts, power/safety envelope, thermal/EMI targets
-│  │     ├─ stage-1-schematic.md       # Real LCSC/MPN BOM, 1-to-1 datasheet pinout, ERC = 0
-│  │     ├─ stage-2-placement.md       # Unrouted placement lock, Buck ≤2mm proximity, 45° layout, DRC = 0
-│  │     ├─ stage-3-routing.md         # Freerouting pipeline, current-scaled widths, all-layer pours, stitching vias
-│  │     └─ stage-4-release.md         # --schematic-parity, physical audit report, Gerber/BOM/CPL
-│  └─ principles/                      # Invariant engineering principles (dynamically loaded)
-│     ├─ INDEX.md
-│     ├─ datasheet-ground-truth.md     # No placeholders; 60 °C derating; exact pin/chamfer polarity
-│     ├─ edge-not-center.md            # Copper-edge to copper-edge math (never center-to-center)
-│     ├─ thermal-and-emi-first.md      # All-layer GND pours (incl. F.Cu), fillets, 45°, no Via-in-Pad
-│     ├─ tool-fit-routing.md           # Freerouting required for fine-pitch ICs
-│     └─ no-unverified-progression.md  # Upstream edits invalidate downstream gates
-├─ agents/                             # Independent adversarial auditor prompts
-│  ├─ datasheet-auditor.md             # Stage 1: Datasheet vs. schematic/BOM 1-to-1 audit
-│  ├─ placement-auditor.md             # Stage 2: Real pad-coordinate math & orientation audit
-│  └─ routing-auditor.md               # Stage 3–4: Physical routing metrics, EMI/DFM & parity audit
-├─ scripts/                            # Zero-dependency Python verification & CI tools
-│  ├─ ci_verify.py                     # Unified CI runner: kicad-cli ERC/DRC JSON + strict physical audit
-│  ├─ gate_check.py                    # SHA-256 hash-locked stage gate lock/verify/status
-│  └─ audit_pcb.py                     # Per-net metrics + strict Via-in-Pad, solder-mask dam, zone & 90° bend checks
-└─ .github/workflows/
-   └─ kicad-verif.yml                  # GitHub Actions CI template (KiCad container + ci_verify.py)
-```
+## Stages
 
----
+| # | Scope | Mechanical checks |
+|---|---|---|
+| 0 | Requirements | profile filled; all 15 risk items decided |
+| 1 | Schematic and BOM | ERC, BOM coverage and placeholders |
+| 2 | Placement | netlist vs. board, DRC, critical pad distances |
+| 3 | Routing and copper | DRC with refill, zero unconnected, placement unchanged, ground pours, net rules, via-in-pad |
+| 4 | Release | all of stage 3, schematic parity, BOM/CPL, Gerber/drill generated and locked |
 
-## Deterministic CI + Hash-Locked Stage Gates
+Disabled and excluded KiCad checks are reported as WARN.
 
-Inspired by `pstack`, `kicad-verif` does **not** rely solely on LLM reviewers. It enforces mechanical checks first, then locks each stage with SHA-256 hashes:
-
-1. **Deterministic CI Gate (`scripts/ci_verify.py`)**:
-   - Runs `kicad-cli sch erc` / `kicad-cli pcb drc --format json` (with `--schematic-parity` in Stage 4) and fails on any blocker (`unconnected_items`, `shorting_items`, `tracks_crossing`, `via_dangling`, `courtyards_overlap`, `hole_clearance`, `silk_over_copper`, `net_conflict`).
-   - Runs `scripts/audit_pcb.py --strict` to mechanically catch **Via-in-Pad**, **solder-mask dam < 0.30 mm**, missing **`F.Cu` GND pour**, missing zone **fillet smoothing / island removal**, and **non-numeric reference designators**.
-2. **Independent Adversarial Audit**: A fresh subagent (`agents/*.md`, ideally on a different model/provider) executes mandatory verification actions (real pad coordinate math, datasheet cross-checks) and issues `VERDICT: GO` or `VERDICT: NO-GO`.
-3. **SHA-256 Hash Lock (`scripts/gate_check.py`)**:
-   ```bash
-   python3 scripts/gate_check.py lock \
-     --dir path/to/pcb \
-     --stage 2 \
-     --auditor "GPT-6.2 Sol High" \
-     --verdict GO \
-     --files MyBoard.kicad_pcb
-   ```
-   If any locked file is edited by even 1 byte after the audit, `gate_check.py verify` exits non-zero and blocks progression until the stage is re-audited.
-
----
-
-## Quick Start
+## Usage
 
 ```bash
 git clone https://github.com/loutlot/kicad-verif.git
+cp kicad-verif/examples/kicad-verif.json <kicad project>/   # fill it in
 
-# Run deterministic CI verification for Stage 3
-python3 scripts/ci_verify.py --stage 3 --pcb /path/to/board.kicad_pcb --dir /path/to/pcb --check-prev-gate
-
-# Generate a physical PCB audit report
-python3 scripts/audit_pcb.py /path/to/board.kicad_pcb --out audit_report.md --strict
+python3 kicad-verif/scripts/ci_verify.py  --dir <project> --stage 0
+# an independent auditor writes audits/stage-0.md (INPUTS: <digest>, VERDICT: GO)
+python3 kicad-verif/scripts/gate_check.py lock   --dir <project> --stage 0 --auditor "<model>" --audit audits/stage-0.md
+python3 kicad-verif/scripts/gate_check.py status --dir <project>
 ```
+
+Point your agent at `skills/kicad-verif/SKILL.md`. Requires Python 3.9+ and `kicad-cli` (override with `KICAD_CLI`).
+
+## Limits
+
+- Gates prevent skipped steps and mistakes; they are not tamper-proof (nothing is signed). To enforce, re-run `ci_verify.py` in CI you control.
+- Return paths, loop area, thermal and insulation adequacy need auditor review.
+- Via-in-pad and pad distance use approximate geometry; rely on KiCad DRC and the fab for soldermask.
+- Tested with KiCad 10.0.4. KiCad 9 is untested.
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License — [LICENSE](LICENSE)

@@ -1,55 +1,47 @@
 ---
 name: kicad-verif
-description: Stage-gated verification harness for KiCad PCB & PCBA design. Enforces evidence-based progression, independent subagent audits, and SHA-256 locked stage gates so agents cannot advance without verified hardware correctness.
+description: Stage-gated verification harness for any KiCad PCB/PCBA design. Use when designing, modifying, reviewing or releasing a KiCad board. Deterministic CI, independent audits and hash-locked stage gates block progression until each stage is proven.
 ---
 
-# kicad-verif — Stage-Gated KiCad Hardware Verification Harness
+# kicad-verif
 
-You are operating under **kicad-verif**, a strict, stage-gated engineering harness for KiCad PCB & PCBA design (inspired by Lauren Tan's `pstack`).
+## Rules
+1. **Evidence, not claims.** Back every statement with tool output, calculation or a datasheet citation.
+2. **No stage without the previous gate.** `gate_check.py verify` must pass before you start editing.
+3. **No self-approval.** A fresh, independent auditor (preferably a different model) issues the verdict.
+4. **Board-specific numbers live in `kicad-verif.json`**, derived from this board's requirements, parts and fab.
+   Never copy limits from another project.
+5. **Exceptions are recorded, never silent.** WARN findings are fixed or waived with a reason. FAIL findings
+   cannot be waived: fix the design, or change the declared limit through a Stage 0 re-audit.
 
-## Core Philosophy
+## Setup (once per project)
+Copy `examples/kicad-verif.json` into the KiCad project directory and fill it in. Commit it together with
+`waivers/`, the audit reports and `.kicad-verif/`.
 
-1. **Prove It With Numbers**: Subjective claims ("fixed", "looks good", "probably safe") are forbidden. Every claim must be backed by CLI output (`kicad-cli`), coordinate math, or datasheet citations.
-2. **Hard Stage Gates (No Unverified Progression)**: You MUST NOT advance from Stage $N$ to Stage $N+1$ until `scripts/gate_check.py verify --stage N` passes.
-3. **Hash-Locked Integrity**: Every stage gate records the SHA-256 hash of the locked design files (`.kicad_sch`, `.kicad_pcb`, `bom.csv`). If you modify ANY upstream file after a gate passed, the hash breaks and you MUST re-run the affected stage's audit before proceeding.
-4. **Independent Adversarial Audit**: The implementing agent NEVER self-approves a stage gate. Every stage requires a fresh, independent subagent audit (preferring a different model/provider when available) that executes concrete verification actions.
+## Stages (load only the active playbook)
 
----
+| Stage | Playbook | Locks | Auditor |
+| :-- | :-- | :-- | :-- |
+| 0 | `playbooks/stage-0-requirements.md` | requirements, profile | independent design review |
+| 1 | `playbooks/stage-1-schematic.md` | all sheets, ERC settings, BOM | `agents/datasheet-auditor.md` |
+| 2 | `playbooks/stage-2-placement.md` | placement manifest (outline, keepouts, footprints) | `agents/placement-auditor.md` |
+| 3 | `playbooks/stage-3-routing.md` | routed PCB, rules | `agents/routing-auditor.md` |
+| 4 | `playbooks/stage-4-release.md` | PCB, BOM/CPL, generated Gerber/drill | `agents/routing-auditor.md` |
 
-## State Machine & Stage Overview
-
-Always execute stages in strict order. Load ONLY the active stage playbook and relevant principles from `skills/principles/INDEX.md`.
-
-| Stage | Playbook | Scope | Lock Target | Required Auditor |
-| :--- | :--- | :--- | :--- | :--- |
-| **Stage 0** | `playbooks/stage-0-requirements.md` | Mechanical constraints, power/safety envelope, thermal & EMI targets | `requirements.md` | Peer design review |
-| **Stage 1** | `playbooks/stage-1-schematic.md` | Schematic, real LCSC/MPN BOM, 1-to-1 pin/polarity match, ERC=0 | `*.kicad_sch`, `bom.csv` | `agents/datasheet-auditor.md` |
-| **Stage 2** | `playbooks/stage-2-placement.md` | **Unrouted** PCB placement, 45°/thermal layout, Buck proximity, DRC=0 | `*.kicad_pcb` (unrouted) | `agents/placement-auditor.md` |
-| **Stage 3** | `playbooks/stage-3-routing.md` | Freerouting / KiCad routing, current-based widths, all-layer pours, stitching vias | `*.kicad_pcb` (routed) | `agents/routing-auditor.md` |
-| **Stage 4** | `playbooks/stage-4-release.md` | `--schematic-parity`, `audit_pcb.py`, 3D check, Gerber/Drill/BOM/CPL | Release artifacts | `agents/routing-auditor.md` |
-
----
-
-## Mandatory Gate Protocol
-
-### Entering Stage $N$ ($N \ge 1$)
-Before making any edits for Stage $N$, run:
+## Gate protocol (same for every stage N)
 ```bash
-python3 <kicad-verif>/scripts/gate_check.py verify --dir <pcb_dir> --stage $((N-1))
+KV=<path to kicad-verif>; DIR=<KiCad project dir>
+python3 $KV/scripts/gate_check.py verify --dir $DIR --stage <N-1>   # before editing (N >= 1)
+# ... do the stage's work ...
+python3 $KV/scripts/ci_verify.py --dir $DIR --stage N               # must end [CI PASS] ... INPUTS: <digest>
+# ... dispatch the auditor; it writes $DIR/audits/stage-N.md ...
+python3 $KV/scripts/gate_check.py lock --dir $DIR --stage N --auditor "<model>" --audit audits/stage-N.md
 ```
-If this command exits non-zero, **STOP**. You are blocked until Stage $N-1$ is verified and locked.
+The audit report must contain the line `INPUTS: <digest>` of the audited CI run and end with `VERDICT: GO`.
+On `NO-GO`: fix, re-run CI, and run a **new** audit. If an upstream artifact must change, go back to that
+stage and re-lock it and every stage after it.
 
-### Closing Stage $N$
-1. **Deterministic CI Gate First (Stages 1–4)**: Run the exact `scripts/ci_verify.py` command documented in the active stage playbook (`--sch` for Stage 1, `--pcb` for Stages 2–3, `--sch` + `--pcb` + `--bom` for Stage 4) with `--out-json .kicad-verif/ci_stage_N.json`. Never dispatch a subagent audit on a board that fails mechanical CI.
-2. Dispatch the required independent auditor agent from `agents/` (never `self`) with:
-   - The exact file paths and CI report JSON
-   - The mechanical check outputs
-   - The stage playbook's checklist
-3. If the auditor returns `NO-GO`, fix all P0/P1 findings, **re-run `ci_verify.py`**, and **re-run the auditor from scratch** on the updated files. Never assume a fix passes without re-audit.
-4. Once the auditor returns `VERDICT: GO`, record the hash-locked, parent-chained gate lock using the exact command in the active stage playbook (passing `--ci-report .kicad-verif/ci_stage_N.json` for Stages 1–4).
-
-### Upstream Rollback Rule
-If a defect discovered in Stage $N$ requires changing an upstream artifact (e.g., changing a pinout, polarity, or component in Stage 1 while working in Stage 3):
-1. Immediately halt Stage $N$.
-2. Return to the upstream stage, make the fix, and **re-lock that upstream stage** via full re-audit.
-3. Re-verify every intermediate stage whose inputs changed before resuming Stage $N$.
+## Waivers
+`waivers/stage-N.json` (see `examples/`): `id` (finding id, `*` wildcards allowed), `reason`, `approved_by`.
+Add a waiver in the stage where the finding first appears. The auditor must judge each reason; ask the
+user before waiving anything that affects safety, cost or fabrication.

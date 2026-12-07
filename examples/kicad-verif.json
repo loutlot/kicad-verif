@@ -1,0 +1,88 @@
+{
+  "project": "board.kicad_pro",
+  "schematic": "board.kicad_sch",
+  "pcb": "board.kicad_pcb",
+  "requirements": "requirements.md",
+  "bom": "bom.csv",
+  "bom_columns": {
+    "reference": "Reference",
+    "required": [
+      "MPN"
+    ]
+  },
+  "ground_nets": [
+    "GND"
+  ],
+  "required_pours": [],
+  "net_rules": {},
+  "pad_distance_rules": [],
+  "via_in_pad": "forbid",
+  "min_via_to_pad_gap_mm": null,
+  "release": {
+    "assembly": false,
+    "cpl": "cpl.csv",
+    "extra_files": []
+  },
+  "risks": {
+    "power_input_protection": {
+      "applies": null,
+      "note": ""
+    },
+    "power_sequencing_boot_state": {
+      "applies": null,
+      "note": ""
+    },
+    "decoupling_bulk_inrush": {
+      "applies": null,
+      "note": ""
+    },
+    "part_derating_thermal": {
+      "applies": null,
+      "note": ""
+    },
+    "switching_converter_layout": {
+      "applies": null,
+      "note": ""
+    },
+    "analog_stability_sensing": {
+      "applies": null,
+      "note": ""
+    },
+    "esd_exposed_ports": {
+      "applies": null,
+      "note": ""
+    },
+    "clock_oscillator": {
+      "applies": null,
+      "note": ""
+    },
+    "controlled_impedance_diffpair": {
+      "applies": null,
+      "note": ""
+    },
+    "return_path_reference": {
+      "applies": null,
+      "note": ""
+    },
+    "insulation_creepage": {
+      "applies": null,
+      "note": ""
+    },
+    "rf_antenna": {
+      "applies": null,
+      "note": ""
+    },
+    "mechanical_fit": {
+      "applies": null,
+      "note": ""
+    },
+    "test_bringup": {
+      "applies": null,
+      "note": ""
+    },
+    "dfm_dfa_fab_capability": {
+      "applies": null,
+      "note": ""
+    }
+  }
+}

@@ -1,0 +1,7 @@
+[
+  {
+    "id": "pour_missing:In2.Cu",
+    "reason": "In2 is a dedicated power plane; adjacent In1 is a continuous reference for all signals",
+    "approved_by": "name of the human or independent auditor"
+  }
+]
