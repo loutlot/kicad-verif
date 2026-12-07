@@ -15,9 +15,10 @@ python3 <kicad-verif>/scripts/gate_check.py verify --dir <pcb_dir> --stage 2
 
 ## Mandatory Steps
 
-1. **Tool Selection & Pre-Routing**
-   - **Never** use a naive coarse-grid custom A\* router for fine-pitch ICs (≤ 0.8 mm pitch). Use **Freerouting** (Specctra `.dsn` → `.ses`) or KiCad's native router.
-   - Pre-route and lock critical switching nodes (`BUCK_SW`: top layer `F.Cu` only, shortest possible, **0 vias**, wide copper) before auto-routing.
+1. **Freerouting Pipeline (Required Default)**
+   - **Never** use a naive coarse-grid custom A\* router for fine-pitch ICs (≤ 0.8 mm pitch). Always use the **Freerouting** pipeline (`kicad-cli` / `pcbnew` Specctra `.dsn` export → `freerouting` CLI → `.ses` import).
+   - Pre-route and lock critical switching nodes (`BUCK_SW`: top layer `F.Cu` only, shortest possible, **0 vias**, wide copper) before invoking Freerouting.
+   - If Freerouting leaves any unconnected pads (`unconnected_items > 0`), increase `-mp` (max passes, e.g., 15–20) or widen fanout corridors in Stage 2 rather than accepting partial routing.
 
 2. **Current-Scaled Net Classes & 45° Routing**
    - Define at least 3 trace-width tiers in Specctra/KiCad net classes:
@@ -38,7 +39,13 @@ python3 <kicad-verif>/scripts/gate_check.py verify --dir <pcb_dir> --stage 2
    - Place staggered **inter-layer GND/PGND stitching vias** (e.g., 5 mm grid, avoiding `L1`/`SW` keepout and ≥ 0.9 mm from SMD pads) so all GND pours are low-impedance bonded.
 
 ## Exit Gate (Stage 3)
-1. `kicad-cli pcb drc`: `unconnected_items = 0`, `shorting_items = 0`, `tracks_crossing = 0`, `via_dangling = 0`.
-2. Run `python3 <kicad-verif>/scripts/audit_pcb.py <board>.kicad_pcb --out audit_report.md`.
+1. **Deterministic CI Check (Must Pass Before Subagent Audit)**:
+   ```bash
+   python3 <kicad-verif>/scripts/ci_verify.py --stage 3 --pcb <board>.kicad_pcb --dir <pcb_dir> --check-prev-gate
+   ```
+   This mechanically enforces:
+   - `unconnected_items = 0`, `shorting_items = 0`, `tracks_crossing = 0`, `via_dangling = 0`, `courtyards_overlap = 0`, `hole_clearance = 0`, `silk_over_copper = 0`
+   - `audit_pcb.py --strict`: 0 Via-in-Pad violations, solder-mask dam ≥ 0.30 mm, `F.Cu` GND pour present, fillet smoothing & `island_removal_mode 1` on all zones.
+2. Generate `audit_report.md` (`python3 <kicad-verif>/scripts/audit_pcb.py <board>.kicad_pcb --out audit_report.md`).
 3. Dispatch `agents/routing-auditor.md` with `audit_report.md` and DRC JSON.
 4. On `VERDICT: GO`, lock Stage 3 with `gate_check.py lock --stage 3 --files <board>.kicad_pcb`.

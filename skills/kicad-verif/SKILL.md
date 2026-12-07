@@ -40,7 +40,10 @@ python3 <kicad-verif>/scripts/gate_check.py verify --dir <pcb_dir> --stage $((N-
 If this command exits non-zero, **STOP**. You are blocked until Stage $N-1$ is verified and locked.
 
 ### Closing Stage $N$
-1. Run all mechanical checks specified in the Stage $N$ playbook (e.g., `kicad-cli sch erc`, `kicad-cli pcb drc`, `scripts/audit_pcb.py`).
+1. **Deterministic CI Gate First**: Run `scripts/ci_verify.py` (which enforces `kicad-cli` ERC/DRC JSON rules + `audit_pcb.py --strict` for Via-in-Pad, solder-mask dam, `F.Cu` pour, zone fillets, and numeric refs). Never waste a subagent audit on a board that fails mechanical CI:
+   ```bash
+   python3 <kicad-verif>/scripts/ci_verify.py --stage N --pcb <board>.kicad_pcb --dir <pcb_dir> --check-prev-gate
+   ```
 2. Dispatch the required independent auditor agent from `agents/` with:
    - The exact file paths
    - The mechanical check outputs
