@@ -26,5 +26,18 @@ python3 <kicad-verif>/scripts/gate_check.py verify --dir <pcb_dir> --stage 3
    - Confirm hand-soldered parts are excluded from PCBA CPL if using single-sided Economic PCBA.
 
 ## Exit Gate (Stage 4)
-1. Dispatch `agents/routing-auditor.md` for final release sign-off on `drc_parity.json`, `audit_report.md`, `bom.csv`, and `cpl.csv`.
-2. On `VERDICT: GO`, lock Stage 4 with `gate_check.py lock --stage 4 --files <board>.kicad_pcb bom.csv cpl.csv`.
+1. **Deterministic CI Check (Parity + BOM Placeholder Rejection + Strict Audit)**:
+   ```bash
+   python3 <kicad-verif>/scripts/ci_verify.py \
+     --stage 4 --sch <board>.kicad_sch --pcb <board>.kicad_pcb --bom bom.csv \
+     --dir <pcb_dir> --check-prev-gate \
+     --out-json <pcb_dir>/.kicad-verif/ci_stage_4.json
+   ```
+2. Dispatch `agents/routing-auditor.md` for final release sign-off on `audit_report.md`, `bom.csv`, `cpl.csv`, and fabrication outputs.
+3. On `VERDICT: GO`, lock Stage 4 including the fabrication archive (Gerbers/Drills) + BOM + CPL:
+   ```bash
+   python3 <kicad-verif>/scripts/gate_check.py lock \
+     --dir <pcb_dir> --stage 4 --auditor "<model/agent>" --verdict GO \
+     --ci-report <pcb_dir>/.kicad-verif/ci_stage_4.json \
+     --files <board>.kicad_pcb bom.csv cpl.csv gerbers.zip
+   ```

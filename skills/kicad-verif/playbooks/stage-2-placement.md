@@ -33,6 +33,18 @@ python3 <kicad-verif>/scripts/gate_check.py verify --dir <pcb_dir> --stage 1
    - Run `kicad-cli pcb drc` and confirm **0** courtyard overlaps, **0** clearance/hole/silkscreen violations (only `unconnected_items` expected).
 
 ## Exit Gate (Stage 2)
-1. Unrouted DRC = 0 placement/courtyard/clearance/silkscreen/hole violations.
+1. **Deterministic CI Check & Placement Manifest Export**:
+   ```bash
+   python3 <kicad-verif>/scripts/ci_verify.py \
+     --stage 2 --pcb <board>.kicad_pcb --dir <pcb_dir> --check-prev-gate \
+     --out-json <pcb_dir>/.kicad-verif/ci_stage_2.json
+   ```
+   This verifies 0 placement/courtyard/clearance/hole/silkscreen violations and exports the normalized placement manifest (`.kicad-verif/stage-2-placement.json`) so Stage 3 routing does not invalidate Stage 2's hash.
 2. Dispatch `agents/placement-auditor.md` (which MUST run coordinate math on actual pad positions, not just footprint centers).
-3. On `VERDICT: GO`, lock Stage 2 with `gate_check.py lock --stage 2 --files <board>.kicad_pcb`.
+3. On `VERDICT: GO`, lock Stage 2 against the normalized placement manifest:
+   ```bash
+   python3 <kicad-verif>/scripts/gate_check.py lock \
+     --dir <pcb_dir> --stage 2 --auditor "<model/agent>" --verdict GO \
+     --ci-report <pcb_dir>/.kicad-verif/ci_stage_2.json \
+     --files .kicad-verif/stage-2-placement.json
+   ```

@@ -40,24 +40,13 @@ python3 <kicad-verif>/scripts/gate_check.py verify --dir <pcb_dir> --stage $((N-
 If this command exits non-zero, **STOP**. You are blocked until Stage $N-1$ is verified and locked.
 
 ### Closing Stage $N$
-1. **Deterministic CI Gate First**: Run `scripts/ci_verify.py` (which enforces `kicad-cli` ERC/DRC JSON rules + `audit_pcb.py --strict` for Via-in-Pad, solder-mask dam, `F.Cu` pour, zone fillets, and numeric refs). Never waste a subagent audit on a board that fails mechanical CI:
-   ```bash
-   python3 <kicad-verif>/scripts/ci_verify.py --stage N --pcb <board>.kicad_pcb --dir <pcb_dir> --check-prev-gate
-   ```
-2. Dispatch the required independent auditor agent from `agents/` with:
-   - The exact file paths
+1. **Deterministic CI Gate First (Stages 1–4)**: Run the exact `scripts/ci_verify.py` command documented in the active stage playbook (`--sch` for Stage 1, `--pcb` for Stages 2–3, `--sch` + `--pcb` + `--bom` for Stage 4) with `--out-json .kicad-verif/ci_stage_N.json`. Never dispatch a subagent audit on a board that fails mechanical CI.
+2. Dispatch the required independent auditor agent from `agents/` (never `self`) with:
+   - The exact file paths and CI report JSON
    - The mechanical check outputs
    - The stage playbook's checklist
-3. If the auditor returns `NO-GO`, fix all P0/P1 findings and **re-run the auditor from scratch** on the updated files. Never assume a fix passes without re-audit.
-4. Once the auditor returns `VERDICT: GO`, record the gate lock:
-```bash
-python3 <kicad-verif>/scripts/gate_check.py lock \
-  --dir <pcb_dir> \
-  --stage N \
-  --auditor "<model/agent name>" \
-  --verdict GO \
-  --files <file1> <file2> ...
-```
+3. If the auditor returns `NO-GO`, fix all P0/P1 findings, **re-run `ci_verify.py`**, and **re-run the auditor from scratch** on the updated files. Never assume a fix passes without re-audit.
+4. Once the auditor returns `VERDICT: GO`, record the hash-locked, parent-chained gate lock using the exact command in the active stage playbook (passing `--ci-report .kicad-verif/ci_stage_N.json` for Stages 1–4).
 
 ### Upstream Rollback Rule
 If a defect discovered in Stage $N$ requires changing an upstream artifact (e.g., changing a pinout, polarity, or component in Stage 1 while working in Stage 3):

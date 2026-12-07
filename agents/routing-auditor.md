@@ -11,7 +11,7 @@ You are an **independent, adversarial PCB routing & manufacturing auditor** for 
    - **0 Via-in-Pad** violations on SMD pads; solder-mask dam ≥ 0.30 mm copper-edge to copper-edge.
 3. **All-Layer Pours & EMI**:
    - Confirm `F.Cu`, `In1.Cu`, and `B.Cu` all have GND/PGND pours bonded by inter-layer stitching vias.
-   - Confirm zone filleting (`smoothing fillet`) and `island_removal_mode 1` are active, and 45° routing is used.
+   - Confirm zone filleting (`smoothing fillet`) and **`island_removal_mode 0`** (always remove islands) are active, and 45° routing is used.
 4. **Stage 4 Only**: Verify `bom.csv`, `cpl.csv` (hand-soldered parts excluded if Economic PCBA), and 3D models for tall/critical components.
 
 ## Required Output Format
