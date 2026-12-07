@@ -41,6 +41,10 @@ The audit report must contain the line `INPUTS: <digest>` of the audited CI run 
 On `NO-GO`: fix, re-run CI, and run a **new** audit. If an upstream artifact must change, go back to that
 stage and re-lock it and every stage after it.
 
+## Reviewing an existing board
+`ci_verify.py --dir $DIR --stage N --review` runs a stage without earlier gates and writes
+`review_stage_N.json`. It cannot lock anything and says nothing about placement drift. Work on a copy.
+
 ## Waivers
 `waivers/stage-N.json` (see `examples/`): `id` (finding id, `*` wildcards allowed), `reason`, `approved_by`.
 Add a waiver in the stage where the finding first appears. The auditor must judge each reason; ask the

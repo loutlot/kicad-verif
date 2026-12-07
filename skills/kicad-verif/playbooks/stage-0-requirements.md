@@ -14,11 +14,16 @@ Write the requirements document and fill `kicad-verif.json` before drawing the s
   cutout. CI fails if Board Setup is looser. Never loosen a rule to make a violation disappear.
 
 ## Profile
+- `fab_process`: the ordered process (layers, copper weight, finish, via treatment) and the capability URL the
+  `fab_minimums` come from. CI only checks that it is written; the auditor checks that the numbers match it,
+  including coupled limits (drill with via diameter, copper weight with width/space, mask web).
 - `risks`: decide **every** entry: `applies` true/false, and a note with the limit or why it does not apply.
 - `ground_nets`; `required_pours` (layer + net that must exist).
 - `net_rules`: `min_width_mm`, `layers`, `max_vias`, `max_length_mm`, derived from current, drop,
   temperature rise (IPC-2152), signal needs and part app notes. Where pad pitch forces a narrow pin escape,
-  declare `neckdown: {"min_width_mm": ..., "max_total_length_mm": ...}` instead of lowering the net's width.
+  or a low-current sense branch shares a power net, declare
+  `narrow_exceptions: [{"min_width_mm", "max_total_length_mm", "layers", "reason"}]` instead of lowering the
+  net's width. CI checks the bounds; the auditor confirms the narrow copper carries what the reason says.
 - `min_trace_angle_deg` (optional house style, e.g. 95): flags sharp bends and branches.
 - `pad_distance_rules`: `{"from": "U1.3", "to": "C3.1", "max_mm": ...}` from the part's layout guidance.
 - `via_in_pad`: `forbid`, or `allow_filled_capped` only if that process is actually ordered.

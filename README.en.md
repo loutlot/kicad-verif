@@ -21,7 +21,7 @@ Each stage needs a **passing mechanical check** and an **independent audit verdi
 | 1 | Schematic and BOM | ERC, BOM coverage and placeholders |
 | 2 | Placement | Board Setup not looser than the fab, netlist vs. board, DRC, critical pad distances |
 | 3 | Routing and copper | DRC with refill, zero unconnected, placement unchanged, ground pours, net rules, via-in-pad |
-| 4 | Release | all of stage 3, schematic parity, BOM/CPL, Gerber/drill generated and locked |
+| 4 | Release | all of stage 3, schematic parity, BOM, every CPL row vs. board, fab notes, Gerber/drill generated and locked |
 
 Disabled and excluded KiCad checks are reported as WARN.
 
@@ -39,11 +39,13 @@ python3 kicad-verif/scripts/gate_check.py status --dir <project>
 
 Point your agent at `skills/kicad-verif/SKILL.md`. Requires Python 3.9+ and `kicad-cli` (override with `KICAD_CLI`).
 
+To review an existing board, run `ci_verify.py ... --review` on a copy (it cannot lock gates).
+
 ## Limits
 
 - Gates prevent skipped steps and mistakes; they are not tamper-proof (nothing is signed). To enforce, re-run `ci_verify.py` in CI you control.
 - Return paths, loop area, thermal and insulation adequacy need auditor review.
-- Via-in-pad and pad distance use approximate geometry; rely on KiCad DRC and the fab for soldermask.
+- Pad geometry covers rect, roundrect, circle and oval (custom pads are treated as rect); rely on KiCad DRC and the fab for soldermask.
 - Tested with KiCad 10.0.4. KiCad 9 is untested.
 
 ## License

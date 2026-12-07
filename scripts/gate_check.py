@@ -95,7 +95,7 @@ def cmd_lock(args: argparse.Namespace) -> int:
     if not report_file.is_file():
         return block("run ci_verify.py first")
     report = json.loads(report_file.read_text(encoding="utf-8"))
-    if report.get("stage") != args.stage or report.get("status") != "PASS" or not report.get("files"):
+    if report.get("mode") != "gate" or report.get("stage") != args.stage or report.get("status") != "PASS" or not report.get("files"):
         return block("CI report is not a PASS for this stage")
     modified = changed(root, report["files"])
     if modified:

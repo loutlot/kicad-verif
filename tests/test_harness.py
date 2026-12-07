@@ -80,14 +80,34 @@ class LearnedFromReviewsTests(unittest.TestCase):
         self.assertFalse(flagged([pad]))
         self.assertTrue(flagged([{**pad, "x": 5}]))
 
-    def test_neckdown_is_bounded(self):
+    def test_narrow_exception_is_bounded_and_needs_reason(self):
         board = {"copper": ["F.Cu"], "zones": [], "vias": [], "pads": [{"ref": "J1", "num": "1", "net": "P", "type": "thru_hole"}],
-                 "segments": [{"net": "P", "layer": "F.Cu", "width": 0.6, "length": 1.5}]}
-        def failed(max_len):
-            rule = {"min_width_mm": 0.8, "neckdown": {"min_width_mm": 0.6, "max_total_length_mm": max_len}}
+                 "segments": [{"net": "P", "layer": "B.Cu", "width": 0.25, "length": 10}]}
+        def failed(**ex):
+            rule = {"min_width_mm": 0.8, "narrow_exceptions": [
+                {"min_width_mm": 0.25, "layers": ["B.Cu"], "max_total_length_mm": 11, "reason": "sense", **ex}]}
             return any(f["id"] == "net_width:P" for f in audit_pcb.routing_checks(board, {"net_rules": {"P": rule}}))
-        self.assertFalse(failed(2.0))
-        self.assertTrue(failed(1.0))
+        self.assertFalse(failed())
+        self.assertTrue(failed(max_total_length_mm=5))
+        self.assertTrue(failed(layers=["F.Cu"]))
+        self.assertTrue(failed(reason=""))
+
+    def test_pad_gap_is_edge_to_edge_and_checks_nets(self):
+        def pad(ref, x, net="N", w=2.0):
+            return {"ref": ref, "num": "1", "net": net, "shape": "rect", "x": x, "y": 0, "w": w, "h": 0.5, "angle": 0}
+        self.assertAlmostEqual(audit_pcb.pad_gap(pad("A", 0), pad("B", 3)), 1.0)
+        rule = {"pad_distance_rules": [{"from": "A.1", "to": "B.1", "max_mm": 2}]}
+        self.assertFalse(audit_pcb.placement_checks({"pads": [pad("A", 0), pad("B", 3)]}, rule))
+        self.assertTrue(audit_pcb.placement_checks({"pads": [pad("A", 0), pad("B", 3, "M")]}, rule))
+
+    def test_stale_cpl_row_is_caught(self):
+        fps = {"C10": {"x": 51.6, "y": 95.3, "rot": 270.0, "side": "F.Cu", "attr": ["smd"]}}
+        def ids(x, y, rot):
+            row = {"Designator": "C10", "Mid X": x, "Mid Y": y, "Layer": "Top", "Rotation": rot}
+            return [f["id"] for f in ci_verify.cpl_findings([row], fps, {"cpl_origin": [50, 116]})]
+        self.assertEqual(ids("1.600mm", "20.700mm", "270"), [])
+        self.assertEqual(ids("3.200mm", "24.500mm", "0.0"), ["cpl:position:C10", "cpl:rotation:C10"])
+        self.assertEqual([f["id"] for f in ci_verify.cpl_findings([], fps, {"cpl_origin": [50, 116]})], ["cpl:missing:C10"])
 
 
 class GateTests(unittest.TestCase):
@@ -97,6 +117,7 @@ class GateTests(unittest.TestCase):
         profile = {"requirements": "requirements.md", "ground_nets": ["GND"],
                    "risks": {k: {"applies": False, "note": "n/a"} for k in ci_verify.RISKS},
                    "fab_minimums": {k: 0.1 for k in ci_verify.REQUIRED_FAB_RULES},
+                   "fab_process": "2-layer",
                    "project": "b.kicad_pro", "schematic": "b.kicad_sch", "bom": "bom.csv"}
         (self.root / "kicad-verif.json").write_text(json.dumps(profile))
         (self.root / "requirements.md").write_text("limits")
@@ -130,6 +151,12 @@ class GateTests(unittest.TestCase):
         (self.root / "requirements.md").write_text("changed")
         self.assertEqual(self.run_script("gate_check.py", "verify", "--stage", "0").returncode, 1)
         self.assertIn("modified", self.run_script("gate_check.py", "status").stdout)
+
+    def test_review_report_cannot_lock(self):
+        res = self.run_script("ci_verify.py", "--stage", "0", "--review")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        report = json.loads((self.root / ".kicad-verif/review_stage_0.json").read_text())
+        self.assertEqual(self.lock(f"INPUTS: {report['inputs_digest']}\nVERDICT: GO\n"), 1)
 
     def test_stage_without_previous_gate_fails(self):
         self.assertEqual(self.ci(1)[0], 1)

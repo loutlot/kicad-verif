@@ -21,6 +21,9 @@
   "release": {
     "assembly": false,
     "cpl": "cpl.csv",
+    "cpl_origin": null,
+    "cpl_rotation_offsets": {},
+    "fab_notes": "fab_notes.md",
     "extra_files": []
   },
   "risks": {
@@ -92,5 +95,6 @@
     "min_through_hole_diameter": null,
     "min_via_diameter": null
   },
-  "min_trace_angle_deg": null
+  "min_trace_angle_deg": null,
+  "fab_process": ""
 }

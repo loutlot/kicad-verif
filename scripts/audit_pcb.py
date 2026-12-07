@@ -137,7 +137,9 @@ def load_board(pcb: Path) -> dict[str, Any]:
         fx, fy = float(at[1]), float(at[2])
         rot = float(at[3]) if len(at) > 3 else 0.0
         ref = next((str(p[2]) for p in children(fp, "property") if p[1] == "Reference"), "")
-        footprints[ref] = {"name": str(fp[1]), "side": value(fp, "layer")}
+        attr = child(fp, "attr") or ["attr"]
+        footprints[ref] = {"name": str(fp[1]), "side": value(fp, "layer"), "x": fx, "y": fy, "rot": rot % 360,
+                           "attr": [str(v) for v in attr[1:]]}
         c, s = math.cos(math.radians(-rot)), math.sin(math.radians(-rot))
         for pad in children(fp, "pad"):
             p_at, size = child(pad, "at"), child(pad, "size")
@@ -148,6 +150,7 @@ def load_board(pcb: Path) -> dict[str, Any]:
                 "x": fx + px * c - py * s, "y": fy + px * s + py * c,
                 "w": float(size[1]), "h": float(size[2]),
                 "angle": float(p_at[3]) if len(p_at) > 3 else 0.0,
+                "rratio": float(value(pad, "roundrect_rratio", "0.25")),
                 "layers": [str(x) for x in ly[1:]] if ly else [],
                 "net": net_of(pad),
             })
@@ -172,19 +175,48 @@ def load_board(pcb: Path) -> dict[str, Any]:
             "pads": pads, "footprints": footprints, "manifest": manifest}
 
 
-def pad_edge_distance(x: float, y: float, pad: dict[str, Any]) -> float:
-    """Signed distance from a point to a pad outline (negative = inside). Rect/circle/oval."""
-    a = math.radians(pad["angle"])
-    dx, dy = x - pad["x"], y - pad["y"]
-    lx, ly = dx * math.cos(a) - dy * math.sin(a), dx * math.sin(a) + dy * math.cos(a)
+def pad_core(pad: dict[str, Any]) -> tuple[list[tuple[float, float]], float]:
+    """A pad as a convex core polygon grown by a corner radius (rect, roundrect, circle, oval)."""
     hw, hh = pad["w"] / 2, pad["h"] / 2
-    if pad["shape"] in ("circle", "oval"):
-        r = min(hw, hh)
-        return math.hypot(max(abs(lx) - (hw - r), 0), max(abs(ly) - (hh - r), 0)) - r
-    qx, qy = abs(lx) - hw, abs(ly) - hh
-    if qx <= 0 and qy <= 0:
-        return max(qx, qy)
-    return math.hypot(max(qx, 0), max(qy, 0))
+    r = {"circle": min(hw, hh), "oval": min(hw, hh),
+         "roundrect": pad.get("rratio", 0.25) * min(pad["w"], pad["h"])}.get(pad["shape"], 0.0)
+    a = math.radians(pad["angle"])
+    c, s = math.cos(a), math.sin(a)
+    corners = [(-(hw - r), -(hh - r)), (hw - r, -(hh - r)), (hw - r, hh - r), (-(hw - r), hh - r)]
+    return [(pad["x"] + x * c + y * s, pad["y"] - x * s + y * c) for x, y in corners], r
+
+
+def _point_segment(p: tuple, a: tuple, b: tuple) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    n = dx * dx + dy * dy
+    t = 0.0 if n == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / n))
+    return math.dist(p, (a[0] + t * dx, a[1] + t * dy))
+
+
+def _edges(poly: list) -> list:
+    return list(zip(poly, poly[1:] + poly[:1]))
+
+
+def _inside(p: tuple, poly: list) -> bool:
+    cross = [(b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) for a, b in _edges(poly)]
+    return all(v > 1e-12 for v in cross) or all(v < -1e-12 for v in cross)
+
+
+def pad_edge_distance(x: float, y: float, pad: dict[str, Any]) -> float:
+    """Signed distance from a point to a pad outline (negative = inside)."""
+    poly, r = pad_core(pad)
+    d = min(_point_segment((x, y), a, b) for a, b in _edges(poly))
+    return (-d if _inside((x, y), poly) else d) - r
+
+
+def pad_gap(p: dict[str, Any], q: dict[str, Any]) -> float:
+    """Copper edge-to-edge distance between two pads (0 if they touch or overlap)."""
+    (a, ra), (b, rb) = pad_core(p), pad_core(q)
+    if any(_inside(v, b) for v in a) or any(_inside(v, a) for v in b):
+        return 0.0
+    d = min([_point_segment(v, e, f) for v in a for e, f in _edges(b)]
+            + [_point_segment(v, e, f) for v in b for e, f in _edges(a)])
+    return max(d - ra - rb, 0.0)
 
 
 def finding(sev: str, fid: str, msg: str) -> dict[str, str]:
@@ -201,10 +233,12 @@ def placement_checks(board: dict[str, Any], profile: dict[str, Any]) -> list[dic
         if not by_pin.get(a) or not by_pin.get(b):
             out.append(finding("FAIL", f"pad_distance:{a}:{b}", f"pad not found for rule {a} -> {b}"))
             continue
-        # pad-centre distance minus half the smaller pad side: conservative edge estimate
-        dist = min(max(math.dist((p["x"], p["y"]), (q["x"], q["y"]))
-                       - min(p["w"], p["h"]) / 2 - min(q["w"], q["h"]) / 2, 0)
-                   for p in by_pin[a] for q in by_pin[b])
+        nets_a, nets_b = {p.get("net") for p in by_pin[a]}, {q.get("net") for q in by_pin[b]}
+        if not nets_a & nets_b and not rule.get("different_nets"):
+            out.append(finding("FAIL", f"pad_distance:{a}:{b}",
+                               f"{a} and {b} are on different nets; wrong pin in the rule? (or set different_nets)"))
+            continue
+        dist = min(pad_gap(p, q) for p in by_pin[a] for q in by_pin[b])
         if dist > limit:
             out.append(finding("FAIL", f"pad_distance:{a}:{b}", f"{a} -> {b} is {dist:.2f} mm > {limit} mm"))
     return out
@@ -264,11 +298,12 @@ def routing_checks(board: dict[str, Any], profile: dict[str, Any]) -> list[dict[
             continue
         if "min_width_mm" in rule:
             narrow = [s for s in segs if s["width"] < rule["min_width_mm"] - 1e-6]
-            neck = rule.get("neckdown")  # pin escape where the pad pitch forbids full width
-            if neck:
-                ok = (all(s["width"] >= neck["min_width_mm"] - 1e-6 for s in narrow)
-                      and sum(s["length"] for s in narrow) <= neck["max_total_length_mm"])
-                narrow = [] if ok else narrow
+            # Declared exceptions: pin escapes, low-current sense branches. Each has its own bounds and reason.
+            for ex in rule.get("narrow_exceptions", []):
+                covered = [s for s in narrow if s["width"] >= ex["min_width_mm"] - 1e-6
+                           and s["layer"] in ex.get("layers", [s["layer"]])]
+                if str(ex.get("reason", "")).strip() and sum(s["length"] for s in covered) <= ex["max_total_length_mm"]:
+                    narrow = [s for s in narrow if s not in covered]
             if narrow:
                 out.append(finding("FAIL", f"net_width:{net}",
                                    f"{net} has {sum(s['length'] for s in narrow):.2f} mm below {rule['min_width_mm']} mm "

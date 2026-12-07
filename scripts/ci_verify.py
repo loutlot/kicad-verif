@@ -56,9 +56,45 @@ def fab_rule_findings(project: dict, minimums: dict) -> list[dict]:
     return out
 
 
+def cpl_findings(rows: list[dict], footprints: dict, release: dict) -> list[dict]:
+    """Every SMD footprint must be in the CPL at the position, angle and side it has on the board."""
+    origin = release.get("cpl_origin")
+    if not (isinstance(origin, list) and len(origin) == 2 and all(isinstance(v, (int, float)) for v in origin)):
+        return [F("FAIL", "cpl:origin", "declare release.cpl_origin: board [x, y] of the CPL's (0,0); CPL Y points up")]
+    offsets = release.get("cpl_rotation_offsets", {})
+    wanted = {r: f for r, f in footprints.items()
+              if "smd" in f["attr"] and not {"exclude_from_pos_files", "dnp"} & set(f["attr"])}
+    out, seen = [], set()
+    for row in rows:
+        try:
+            ref = row["Designator"].strip()
+            x, y = (float(row[k].strip().removesuffix("mm")) for k in ("Mid X", "Mid Y"))
+            rot, side = float(row["Rotation"]), row["Layer"].strip().lower()
+        except (KeyError, ValueError, AttributeError) as exc:
+            return [F("FAIL", "cpl:format", f"CPL needs Designator, Mid X, Mid Y, Layer, Rotation in mm: {exc}")]
+        if ref in seen:
+            out.append(F("FAIL", f"cpl:duplicate:{ref}", f"{ref} appears twice"))
+        seen.add(ref)
+        fp = footprints.get(ref)
+        if not fp:
+            out.append(F("FAIL", f"cpl:extra:{ref}", f"{ref} is not on the board"))
+            continue
+        bx, by = origin[0] + x, origin[1] - y
+        if abs(bx - fp["x"]) > 0.01 or abs(by - fp["y"]) > 0.01:
+            out.append(F("FAIL", f"cpl:position:{ref}", f"{ref} CPL places it at board ({bx:.3f},{by:.3f}), "
+                         f"board has ({fp['x']:.3f},{fp['y']:.3f})"))
+        if abs((rot - fp["rot"] - offsets.get(ref, 0) + 180) % 360 - 180) > 0.1:
+            out.append(F("FAIL", f"cpl:rotation:{ref}", f"{ref} CPL rotation {rot}, board {fp['rot']} "
+                         f"(declare assembler corrections in release.cpl_rotation_offsets)"))
+        if side.startswith("b") != (fp["side"] == "B.Cu"):
+            out.append(F("FAIL", f"cpl:side:{ref}", f"{ref} CPL side '{side}', board {fp['side']}"))
+    out += [F("FAIL", f"cpl:missing:{r}", f"SMD footprint {r} is not in the CPL") for r in sorted(set(wanted) - seen)]
+    return out
+
+
 class Check:
-    def __init__(self, root: Path, stage: int):
-        self.root, self.stage = root, stage
+    def __init__(self, root: Path, stage: int, review: bool = False):
+        self.root, self.stage, self.review = root, stage, review
         self.findings: list[dict[str, str]] = []
         self.files: dict[str, str | None] = {}
         self.profile: dict = {}
@@ -205,7 +241,7 @@ class Check:
 
     # ---------------------------------------------------------------- stages
     def run(self) -> None:
-        if self.stage:
+        if self.stage and not self.review:
             errors = gate.chain_errors(self.root, self.stage - 1)
             if errors:
                 raise RuntimeError(f"previous gate invalid: {errors[0]}")
@@ -227,6 +263,9 @@ class Check:
             value = self.profile.get("fab_minimums", {}).get(key)
             if not isinstance(value, (int, float)) or value <= 0:
                 self.fail(f"profile:fab_minimums:{key}", f"declare fab_minimums.{key} (mm) from the fab's capability page")
+
+        if not str(self.profile.get("fab_process", "")).strip():
+            self.fail("profile:fab_process", "state the fab process (layers, copper weight, finish) and capability URL")
 
     def stage1(self, pro: str | None) -> None:
         self.need(pro, "project (.kicad_pro)")
@@ -260,10 +299,12 @@ class Check:
         self.kicad_report("drc", pcb, allow_unconnected=True)
         self.findings += pcbmod.placement_checks(board, self.profile)
         manifest = self.root / gate.STATE / "stage-2-placement.json"
+        if self.review:
+            return  # never create or overwrite a baseline in review mode
         manifest.write_text(json.dumps(board["manifest"], indent=1, sort_keys=True) + "\n", encoding="utf-8")
         self.track(f"{gate.STATE}/{manifest.name}")
 
-    def stage3(self, pro: str | None, parity: bool = False) -> tuple[dict, Path]:
+    def stage3(self, pro: str | None, parity: bool = False) -> tuple[dict, Path, dict]:
         self.need(pro, "project (.kicad_pro)")
         self.files.pop(pro, None)  # GUI rewrites cosmetic keys; hash only what affects checks
         self.track(f"{pro}#board,net_settings,erc")
@@ -278,23 +319,27 @@ class Check:
         self.kicad_report("drc", pcb, parity=parity)
         self.findings += pcbmod.routing_checks(board, self.profile)
         locked = self.root / gate.STATE / "stage-2-placement.json"
-        if json.loads(locked.read_text(encoding="utf-8")) != json.loads(json.dumps(board["manifest"])):
+        if self.review:
+            pass  # no approved placement baseline exists for a retrospective review
+        elif json.loads(locked.read_text(encoding="utf-8")) != json.loads(json.dumps(board["manifest"])):
             self.fail("placement:drift", "outline/keepouts/footprints differ from the locked stage 2 manifest")
         report = self.root / gate.STATE / f"audit_stage_{self.stage}_pcb.md"
         report.write_text(pcbmod.metrics_report(pcb, board, self.findings), encoding="utf-8")
-        return comps, pcb
+        return comps, pcb, board
 
     def stage4(self, pro: str | None) -> None:
-        comps, pcb = self.stage3(pro, parity=True)
+        comps, pcb, board = self.stage3(pro, parity=True)
         release = self.profile.get("release", {})
         self.bom(release.get("bom") or self.profile.get("bom"), comps)
         if release.get("assembly", False):
-            self.need(release.get("cpl"), "placement (CPL) file")
+            with self.need(release.get("cpl"), "placement (CPL) file").open(encoding="utf-8-sig", newline="") as fh:
+                self.findings += cpl_findings(list(csv.DictReader(fh)), board["footprints"], release)
+        self.need(release.get("fab_notes"), "fab notes (stackup, copper, finish, via treatment)")
         fab = self.root / gate.STATE / "fab"  # owned by this tool; never a user folder
         shutil.rmtree(fab, ignore_errors=True)
         fab.mkdir()
         self.cli("pcb", "export", "gerbers", "--check-zones", "-o", f"{fab}/", str(pcb))
-        self.cli("pcb", "export", "drill", "-o", f"{fab}/", str(pcb))
+        self.cli("pcb", "export", "drill", "--excellon-separate-th", "-o", f"{fab}/", str(pcb))
         outputs = sorted(p for p in fab.iterdir() if p.is_file())
         if not outputs:
             self.fail("release:fab", "no fabrication outputs were generated")
@@ -308,19 +353,23 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="kicad-verif deterministic stage checks")
     ap.add_argument("--dir", type=Path, required=True, help="project directory containing kicad-verif.json")
     ap.add_argument("--stage", type=int, required=True, choices=range(5))
+    ap.add_argument("--review", action="store_true",
+                    help="audit an existing board: skip gate checks; the report cannot be used to lock")
     args = ap.parse_args()
     root = args.dir.resolve()
     (root / gate.STATE).mkdir(parents=True, exist_ok=True)
-    check = Check(root, args.stage)
+    check = Check(root, args.stage, args.review)
     try:
         check.run()
     except Exception as exc:  # fail closed
         check.fail("ci:error", f"{type(exc).__name__}: {exc}")
     findings = check.apply_waivers()
     status = "FAIL" if any(f["severity"] in ("FAIL", "WARN") for f in findings) else "PASS"
-    report = {"stage": args.stage, "status": status, "timestamp": datetime.now(timezone.utc).isoformat(),
+    report = {"stage": args.stage, "mode": "review" if args.review else "gate", "status": status, "timestamp": datetime.now(timezone.utc).isoformat(),
               "inputs_digest": gate.digest(check.files), "files": check.files, "findings": findings}
     out = gate.ci_path(root, args.stage)
+    if args.review:
+        out = out.with_name(f"review_stage_{args.stage}.json")
     out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     shown = [f for f in findings if f["severity"] != "WAIVED"]
     for f in shown[:60]:
