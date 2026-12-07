@@ -65,10 +65,12 @@ class LearnedFromReviewsTests(unittest.TestCase):
         def seg(end):
             return {"net": "N", "layer": "F.Cu", "start": (0, 0), "end": end, "arc": False, "length": 1}
         self.assertFalse(audit_pcb.sharp_angles([seg((1, 0)), seg((-1, 0))], 95))
+        self.assertFalse(audit_pcb.sharp_angles([seg((1, 0)), seg((-1, 0)), seg((0, 1))], 95))  # square tee
+        self.assertTrue(audit_pcb.sharp_angles([seg((1, 0)), seg((0, 1))], 95))  # 90 degree bend
         self.assertTrue(audit_pcb.sharp_angles([seg((1, 0)), seg((-1, 0)), seg((1, 1))], 95))
 
     def test_neckdown_is_bounded(self):
-        board = {"copper": ["F.Cu"], "zones": [], "vias": [], "pads": [{"net": "P", "type": "thru_hole"}],
+        board = {"copper": ["F.Cu"], "zones": [], "vias": [], "pads": [{"ref": "J1", "num": "1", "net": "P", "type": "thru_hole"}],
                  "segments": [{"net": "P", "layer": "F.Cu", "width": 0.6, "length": 1.5}]}
         def failed(max_len):
             rule = {"min_width_mm": 0.8, "neckdown": {"min_width_mm": 0.6, "max_total_length_mm": max_len}}

@@ -211,7 +211,7 @@ def placement_checks(board: dict[str, Any], profile: dict[str, Any]) -> list[dic
 
 
 def sharp_angles(segments: list[dict[str, Any]], limit_deg: float) -> list[tuple[str, str, float, float]]:
-    """Every branch pair at every shared endpoint, including 3+ way junctions."""
+    """Bends sharper than limit_deg; at 3+ way junctions only acute branches (a square tee is normal)."""
     nodes: dict[tuple, list[float]] = defaultdict(list)
     for s in segments:
         if s["arc"] or s["length"] < 1e-3:
@@ -222,7 +222,8 @@ def sharp_angles(segments: list[dict[str, Any]], limit_deg: float) -> list[tuple
     out = []
     for (net, _layer, x, y), headings in nodes.items():
         angles = [abs((p - q + 180) % 360 - 180) for i, p in enumerate(headings) for q in headings[i + 1:]]
-        if angles and min(angles) < limit_deg - 0.5:
+        limit = limit_deg if len(headings) == 2 else min(limit_deg, 90)
+        if angles and min(angles) < limit - 0.5:
             out.append((net, _layer, x, y))
     return out
 
