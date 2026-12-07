@@ -2,62 +2,106 @@
 
 **日本語** | [English](README.en.md)
 
-AI エージェントで KiCad の PCB / PCBA を設計するための、ステージゲート付き検証ハーネス（スキル群）です。[`pstack`](https://github.com/cursor/plugins/tree/main/pstack) の構造を参考にしています。
+AI エージェントと一緒に **KiCad の PCB / PCBA を設計・検証し、製造に出せるデータ（Gerber / ドリル / BOM / CPL）まで仕上げる**ための、ステージゲート付き検証ハーネス＆スキル集です。[`pstack`](https://github.com/cursor/plugins/tree/main/pstack) の構造を参考にしています。
 
-次のステージへ進むには、**機械チェックの PASS** と **独立監査の GO** が必要です。通過後に対象ファイルが変わると、ゲートは無効になります。
+| 2D レイアウト（KiCad） | 3D プレビュー |
+| :---: | :---: |
+| ![KiCad 2D PCB layout example](docs/images/example-pcb-2d.png) | ![KiCad 3D PCB render example](docs/images/example-pcb-3d.png) |
 
-## 考え方
+*`kicad-verif` のワークフローで設計・検証した基板の例（LED リング付き HAT 基板）*
 
-- **基板固有の値はスキルに書かない。** 線幅・距離・ビア数などは、プロジェクトごとの `kicad-verif.json` に要件・部品・製造条件から決めて書きます。
-- **FAIL は例外不可。** その基板自身が宣言した制限の違反と、KiCad のエラーです。
-- **WARN は修正するか、理由を記録して例外にする。** 一般的なベストプラクティスです。例：全ての銅層の空き領域には GND ベタを置く（アンテナ、静電容量センサ、絶縁距離、インピーダンス制御、専用電源プレーンなどの理由があれば `waivers/` に記録）。
-- **検査できなかったら FAIL。** ツールのエラー、想定外のレポート、ファイル欠落は合格扱いにしません。
+## これで何ができるか
 
-## ステージ
+AI エージェントに基板設計を任せると、「ERC / DRC のエラーを無視して先に進む」「製造業者の下限より緩いルールで配線してしまう」「未配線や部品の食い違いを残したまま出図する」といった事故が起きがちです。
 
-| # | 内容 | 機械チェック |
-|---|---|---|
-| 0 | 要件と設計条件 | プロファイル記入、製造下限値（`fab_minimums`）の宣言、15項目のリスク全てに適用/非適用の判断 |
-| 1 | 回路図と BOM | ERC、BOM の網羅性とプレースホルダ |
-| 2 | 配置 | KiCad の基板設定が製造下限より緩くないか、ネットリストと基板の照合、DRC、重要パッド間距離 |
-| 3 | 配線とベタ | DRC（ゾーン再充填）、未配線0、配置が Stage 2 と同一、GND ベタ、ネット別制限、Via-in-Pad |
-| 4 | 出図 | Stage 3 の全項目、回路図パリティ、BOM、CPL と基板の全行照合、製造指示書、Gerber/ドリル生成とロック |
+`kicad-verif` は、設計プロセスを **5 つのステージ（要件 → 回路図 → 配置 → 配線 → 出図）** に分割し、各ステージの通過条件を機械チェックと独立監査で縛ることで、AI 主導の基板設計を現実的に回せるようにします。
 
-KiCad 側で無効化・除外されたチェックも WARN として表示されます。
+- **ゼロからの PCB / PCBA 設計をステージごとに進行管理**
+  要件・製造条件の宣言から、回路図、配置、配線・GND ベタ、最終の Gerber / ドリル / BOM / CPL 出図まで、順番を飛ばさずに進められます。
+- **KiCad 連携の自動検証（外部ライブラリ不要）**
+  `kicad-cli` と Python 標準ライブラリだけで、ERC / DRC、未配線チェック、ネットリストと基板の照合、GND ベタ、Via-in-Pad、BOM / CPL の整合性などを自動検査します。
+- **手戻り・改変の自動検知**
+  各ステージを通過すると入力ファイルのダイジェストを含めてゲートがロックされます。後から回路図や基板を変更するとゲートが自動で無効になり、再検証が必要になります。
+- **既存基板のレビューにも利用可能**
+  完成済みの KiCad プロジェクトに対しても、`--review` モードで機械チェックを走らせて問題点を洗い出せます。
 
-## 使い方
+## ステージの流れ
+
+次のステージへ進むには、**機械チェックの PASS** と **独立した監査役（別エージェント等）の GO** の両方が必要です。
+
+| Stage | フェーズ | 主な機械チェック |
+| :---: | --- | --- |
+| **0** | 要件と設計条件 | プロファイル記入、製造下限値（`fab_minimums`）の宣言、15 項目のリスク判断 |
+| **1** | 回路図と BOM | ERC、BOM の網羅性とプレースホルダ検出 |
+| **2** | 部品配置 | 基板設定が製造下限より緩くないか、ネットリストと基板の照合、DRC、重要パッド間距離 |
+| **3** | 配線とベタ | ゾーン再充填込みの DRC、未配線 0、Stage 2 から配置が変わっていないこと、GND ベタ、ネット別制限、Via-in-Pad |
+| **4** | 出図 | Stage 3 の全項目、回路図パリティ、BOM / CPL と基板の全行照合、製造指示書、Gerber / ドリル生成とロック |
+
+※ KiCad 側で無効化・除外されたチェック項目も WARN として可視化されます。
+
+## 設計方針
+
+- **基板固有の数値はスキルに書かない**
+  線幅・クリアランス・ビア数などは、プロジェクトごとの `kicad-verif.json` に要件・部品・製造条件から決めて記述します。
+- **FAIL は例外不可**
+  その基板自身が宣言した制限の違反や KiCad のエラーは、例外扱いにして通過できません。
+- **WARN は修正するか、理由を記録して例外（waiver）にする**
+  一般的なベストプラクティス（例：空き銅層への GND ベタ配置）は、アンテナ・静電容量センサ・絶縁距離・インピーダンス制御・専用電源プレーン等の正当な理由があれば `waivers/` に記録して通過できます。
+- **検査できなければ FAIL（Fail closed）**
+  ツールのエラー、想定外のレポート形式、ファイル欠落は合格扱いにしません。
+
+## クイックスタート
+
+### 必要なもの
+- Python 3.9 以上（標準ライブラリのみで動作）
+- `kicad-cli`（パスが異なる場合は環境変数 `KICAD_CLI` で指定可能。KiCad 10.0.4 で動作確認済み）
+
+### セットアップと実行
 
 ```bash
 git clone https://github.com/loutlot/kicad-verif.git
-cp kicad-verif/examples/kicad-verif.json <KiCadプロジェクト>/   # 記入する
+cp kicad-verif/examples/kicad-verif.json <KiCadプロジェクト>/   # 基板の要件・製造条件を記入
+```
 
-python3 kicad-verif/scripts/ci_verify.py  --dir <プロジェクト> --stage 0
-# 独立した監査役が audits/stage-0.md を書く（INPUTS: <digest> と VERDICT: GO）
-python3 kicad-verif/scripts/gate_check.py lock   --dir <プロジェクト> --stage 0 --auditor "<モデル名>" --audit audits/stage-0.md
+設計を進める AI エージェントには `skills/kicad-verif/SKILL.md` を読み込ませてください。各ステージの検証とロックは以下のコマンドで行います。
+
+```bash
+# 1. 機械チェックを実行
+python3 kicad-verif/scripts/ci_verify.py --dir <プロジェクト> --stage 0
+
+# 2. 独立した監査役が audits/stage-0.md を作成（INPUTS: <digest> と VERDICT: GO を記載）
+
+# 3. ゲートをロックして次のステージへ
+python3 kicad-verif/scripts/gate_check.py lock \
+  --dir <プロジェクト> --stage 0 --auditor "<モデル名>" --audit audits/stage-0.md
+
+# 現在の進行状況を確認
 python3 kicad-verif/scripts/gate_check.py status --dir <プロジェクト>
 ```
 
-エージェントには `skills/kicad-verif/SKILL.md` を読み込ませてください。必要なものは Python 3.9 以上と `kicad-cli` です（場所は `KICAD_CLI` で指定可能）。
+完成済みの基板を後からチェックしたい場合は、プロジェクトのコピーに対して `--review` を付けて実行します（レビュー専用のためゲートはロックできません）。
 
-完成済みの基板を後からレビューするときは、コピーに対して `ci_verify.py ... --review` を使います（ゲートはロックできません）。
-
-## 構成
-
-```text
-skills/kicad-verif/   SKILL.md と ステージ別 playbooks
-skills/principles/    設計原則と一次資料
-agents/               監査役の指示
-scripts/              ci_verify.py / gate_check.py / audit_pcb.py（標準ライブラリのみ）
-examples/             プロファイルと例外ファイルの雛形
-tests/                回帰テスト（KiCad 不要）
+```bash
+python3 kicad-verif/scripts/ci_verify.py --dir <プロジェクトのコピー> --stage 4 --review
 ```
 
-## 限界
+## リポジトリ構成
 
-- ゲートは**手順の抜けやミスを防ぐ仕組み**で、改ざん耐性はありません。監査役の名前やレポートは署名されていません。強制したい場合は、自分が管理する CI で `ci_verify.py` を再実行してください。
-- リターンパス、ループ面積、熱、絶縁距離の妥当性などは機械判定できず、監査役のレビューが必要です。
-- パッド形状は矩形・角丸・円・長円に対応します（カスタム形状は矩形として近似）。レジストの判定は KiCad DRC と製造側の確認を使ってください。
-- KiCad 10.0.4 で動作確認しています。KiCad 9 は未検証です。
+```text
+skills/kicad-verif/   SKILL.md とステージ別プレイブック
+skills/principles/    設計原則と一次資料
+agents/               独立監査役向けの指示
+scripts/              ci_verify.py / gate_check.py / audit_pcb.py（標準ライブラリのみ）
+examples/             kicad-verif.json と例外（waiver）ファイルの雛形
+tests/                回帰テスト（KiCad 不要で実行可能）
+```
+
+## 限界と注意点
+
+- ゲートは**手順の抜けやうっかりミスを防ぐ仕組み**であり、改ざん耐性はありません（監査役名やレポートは暗号署名されません）。厳密に強制したい場合は、管理下の CI で `ci_verify.py` を再実行してください。
+- リターンパス、ループ面積、放熱、絶縁距離の妥当性などは機械判定できないため、独立監査役のレビューが前提です。
+- パッド形状は矩形・角丸・円・長円に対応します（カスタム形状は矩形として近似）。レジストの判定は KiCad DRC と製造業者側の確認を併用してください。
+- KiCad 10.0.4 で動作確認しています（KiCad 9 は未検証）。
 
 ## ライセンス
 
