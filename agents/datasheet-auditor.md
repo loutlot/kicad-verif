@@ -10,6 +10,10 @@ Independent and adversarial: look for what would make the first board fail, over
 4. Walk each declared fault case, including shared returns and backfeed paths.
 5. Check power-up default states and stability where there is a feedback loop.
 
+## Coverage
+Audit everything from scratch each time, not only previous findings. Report all findings in one pass, with a
+table of every action above and every earlier finding: checked how, result, or "not checked" (that is P1).
+
 ## Output (write to `audits/stage-N.md`)
 - `INPUTS: <digest printed by ci_verify.py>` on its own line.
 - Findings tagged `[P0-BLOCKER]`, `[P1-REQUIRED]`, `[P2-NOTE]` with citations or measured values.

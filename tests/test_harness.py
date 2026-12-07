@@ -54,12 +54,36 @@ class PcbTests(unittest.TestCase):
         self.assertNotEqual(self.load(board())["manifest"], self.load(board(pad_x=0.2))["manifest"])
 
 
+class LearnedFromReviewsTests(unittest.TestCase):
+    def test_loose_board_setup_fails_even_if_drc_would_pass(self):
+        project = {"board": {"design_settings": {"rules": {"min_copper_edge_clearance": 0.0, "min_clearance": 0.0}}},
+                   "net_settings": {"classes": [{"clearance": 0.2}]}}
+        found = ci_verify.fab_rule_findings(project, {"min_copper_edge_clearance": 0.2, "min_clearance": 0.127})
+        self.assertEqual([f["id"] for f in found], ["board_setup:min_copper_edge_clearance"])
+
+    def test_sharp_angle_at_three_way_junction(self):
+        def seg(end):
+            return {"net": "N", "layer": "F.Cu", "start": (0, 0), "end": end, "arc": False, "length": 1}
+        self.assertFalse(audit_pcb.sharp_angles([seg((1, 0)), seg((-1, 0))], 95))
+        self.assertTrue(audit_pcb.sharp_angles([seg((1, 0)), seg((-1, 0)), seg((1, 1))], 95))
+
+    def test_neckdown_is_bounded(self):
+        board = {"copper": ["F.Cu"], "zones": [], "vias": [], "pads": [{"net": "P", "type": "thru_hole"}],
+                 "segments": [{"net": "P", "layer": "F.Cu", "width": 0.6, "length": 1.5}]}
+        def failed(max_len):
+            rule = {"min_width_mm": 0.8, "neckdown": {"min_width_mm": 0.6, "max_total_length_mm": max_len}}
+            return any(f["id"] == "net_width:P" for f in audit_pcb.routing_checks(board, {"net_rules": {"P": rule}}))
+        self.assertFalse(failed(2.0))
+        self.assertTrue(failed(1.0))
+
+
 class GateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         profile = {"requirements": "requirements.md", "ground_nets": ["GND"],
                    "risks": {k: {"applies": False, "note": "n/a"} for k in ci_verify.RISKS},
+                   "fab_minimums": {k: 0.1 for k in ci_verify.REQUIRED_FAB_RULES},
                    "project": "b.kicad_pro", "schematic": "b.kicad_sch", "bom": "bom.csv"}
         (self.root / "kicad-verif.json").write_text(json.dumps(profile))
         (self.root / "requirements.md").write_text("limits")

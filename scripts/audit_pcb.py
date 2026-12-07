@@ -98,6 +98,7 @@ def load_board(pcb: Path) -> dict[str, Any]:
                 continue
             xy = [(float(p[1]), float(p[2])) for p in pts]
             segments.append({
+                "start": xy[0], "end": xy[-1], "arc": tag == "arc",
                 "length": sum(math.dist(a, b) for a, b in zip(xy, xy[1:])),
                 "width": float(value(s, "width", "0")),
                 "layer": value(s, "layer"),
@@ -209,6 +210,23 @@ def placement_checks(board: dict[str, Any], profile: dict[str, Any]) -> list[dic
     return out
 
 
+def sharp_angles(segments: list[dict[str, Any]], limit_deg: float) -> list[tuple[str, str, float, float]]:
+    """Every branch pair at every shared endpoint, including 3+ way junctions."""
+    nodes: dict[tuple, list[float]] = defaultdict(list)
+    for s in segments:
+        if s["arc"] or s["length"] < 1e-3:
+            continue
+        for a, b in ((s["start"], s["end"]), (s["end"], s["start"])):
+            heading = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+            nodes[(s["net"], s["layer"], round(a[0], 3), round(a[1], 3))].append(heading)
+    out = []
+    for (net, _layer, x, y), headings in nodes.items():
+        angles = [abs((p - q + 180) % 360 - 180) for i, p in enumerate(headings) for q in headings[i + 1:]]
+        if angles and min(angles) < limit_deg - 0.5:
+            out.append((net, _layer, x, y))
+    return out
+
+
 def routing_checks(board: dict[str, Any], profile: dict[str, Any]) -> list[dict[str, str]]:
     out = placement_checks(board, profile)
     copper, zones = board["copper"], board["zones"]
@@ -243,9 +261,17 @@ def routing_checks(board: dict[str, Any], profile: dict[str, Any]) -> list[dict[
         if net not in all_nets:
             out.append(finding("FAIL", f"net_rule:{net}", f"net_rules names unknown net '{net}'"))
             continue
-        if "min_width_mm" in rule and any(s["width"] < rule["min_width_mm"] - 1e-6 for s in segs):
-            out.append(finding("FAIL", f"net_width:{net}",
-                               f"{net} min width {min(s['width'] for s in segs)} < {rule['min_width_mm']} mm"))
+        if "min_width_mm" in rule:
+            narrow = [s for s in segs if s["width"] < rule["min_width_mm"] - 1e-6]
+            neck = rule.get("neckdown")  # pin escape where the pad pitch forbids full width
+            if neck:
+                ok = (all(s["width"] >= neck["min_width_mm"] - 1e-6 for s in narrow)
+                      and sum(s["length"] for s in narrow) <= neck["max_total_length_mm"])
+                narrow = [] if ok else narrow
+            if narrow:
+                out.append(finding("FAIL", f"net_width:{net}",
+                                   f"{net} has {sum(s['length'] for s in narrow):.2f} mm below {rule['min_width_mm']} mm "
+                                   f"(narrowest {min(s['width'] for s in narrow)})"))
         if "layers" in rule:
             bad = {s["layer"] for s in segs} - set(rule["layers"])
             if bad:
@@ -255,6 +281,11 @@ def routing_checks(board: dict[str, Any], profile: dict[str, Any]) -> list[dict[
         length = sum(s["length"] for s in segs)
         if "max_length_mm" in rule and length > rule["max_length_mm"]:
             out.append(finding("FAIL", f"net_length:{net}", f"{net} is {length:.2f} mm > {rule['max_length_mm']} mm"))
+
+    # Optional house style: no bends or branches sharper than the declared angle.
+    if profile.get("min_trace_angle_deg"):
+        for net, layer, x, y in sharp_angles(board["segments"], profile["min_trace_angle_deg"]):
+            out.append(finding("WARN", f"trace_angle:{net}", f"{net} on {layer} has a sharp angle at ({x},{y})"))
 
     # Via drill opening on a solderable SMD land. Allowed only if the fab process fills/caps it.
     policy = profile.get("via_in_pad", "forbid")

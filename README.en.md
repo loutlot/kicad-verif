@@ -17,9 +17,9 @@ Each stage needs a **passing mechanical check** and an **independent audit verdi
 
 | # | Scope | Mechanical checks |
 |---|---|---|
-| 0 | Requirements | profile filled; all 15 risk items decided |
+| 0 | Requirements | profile filled; `fab_minimums` declared; all 15 risk items decided |
 | 1 | Schematic and BOM | ERC, BOM coverage and placeholders |
-| 2 | Placement | netlist vs. board, DRC, critical pad distances |
+| 2 | Placement | Board Setup not looser than the fab, netlist vs. board, DRC, critical pad distances |
 | 3 | Routing and copper | DRC with refill, zero unconnected, placement unchanged, ground pours, net rules, via-in-pad |
 | 4 | Release | all of stage 3, schematic parity, BOM/CPL, Gerber/drill generated and locked |
 

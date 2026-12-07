@@ -3,7 +3,8 @@
 ## Work
 - Finalise BOM and, if assembled by a vendor, CPL (`release.assembly: true`). Check sides, rotations and
   variants in the assembler's preview.
-- Check mechanical fit with 3D models or dimensioned envelopes; a model file merely existing proves nothing.
+- Check mechanical fit with 3D models or dimensioned envelopes; a model file merely existing proves nothing. Export the board STEP and
+  resolve every missing-model warning.
 - Keep `.kicad_sch`, `.kicad_pcb`, `.kicad_pro` with the same name in one folder (KiCad parity needs it).
 - Write fab notes: stackup, thickness, finish, impedance, via filling.
 

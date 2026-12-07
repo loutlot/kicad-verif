@@ -35,6 +35,25 @@ RISKS = (
 )
 PLACEHOLDER_RE = re.compile(r"\b(VERIFY_\w*|TBD|TODO|PLACEHOLDER|UNKNOWN|XXX+)\b", re.IGNORECASE)
 F = pcbmod.finding
+# Rules whose zero/low value makes DRC "clean" on unmanufacturable copper.
+REQUIRED_FAB_RULES = (
+    "min_clearance", "min_copper_edge_clearance", "min_track_width",
+    "min_through_hole_diameter", "min_via_diameter",
+)
+
+
+def fab_rule_findings(project: dict, minimums: dict) -> list[dict]:
+    """KiCad DRC only enforces what Board Setup says; compare it with what the fab can build."""
+    rules = project.get("board", {}).get("design_settings", {}).get("rules", {})
+    classes = project.get("net_settings", {}).get("classes", [])
+    out = []
+    for key, wanted in minimums.items():
+        have = rules.get(key)
+        if key == "min_clearance" and classes:  # net class clearances also enforce spacing
+            have = max(have or 0, min(c.get("clearance", 0) for c in classes))
+        if have is None or have < wanted - 1e-9:
+            out.append(F("FAIL", f"board_setup:{key}", f"Board Setup {key}={have} is looser than fab minimum {wanted}"))
+    return out
 
 
 class Check:
@@ -204,6 +223,10 @@ class Check:
                 self.fail(f"risk:{key}", f"decide risks.{key}: applies true/false plus a note (limits or why not)")
         if not self.profile.get("ground_nets"):
             self.fail("profile:ground_nets", "declare ground_nets (reference net names)")
+        for key in REQUIRED_FAB_RULES:
+            value = self.profile.get("fab_minimums", {}).get(key)
+            if not isinstance(value, (int, float)) or value <= 0:
+                self.fail(f"profile:fab_minimums:{key}", f"declare fab_minimums.{key} (mm) from the fab's capability page")
 
     def stage1(self, pro: str | None) -> None:
         self.need(pro, "project (.kicad_pro)")
@@ -214,6 +237,10 @@ class Check:
         comps, _ = self.netlist(sch)
         self.bom(self.profile.get("bom"), comps)
 
+    def board_setup(self, pro: str) -> None:
+        project = json.loads((self.root / pro).read_text(encoding="utf-8"))
+        self.findings += fab_rule_findings(project, self.profile.get("fab_minimums", {}))
+
     def board_inputs(self) -> tuple[Path, Path, dict]:
         sch = self.schematic()
         pcb = self.need(self.profile.get("pcb"), "pcb")
@@ -222,7 +249,8 @@ class Check:
     def stage2(self, pro: str | None) -> None:
         self.need(pro, "project (.kicad_pro)")
         self.files.pop(pro, None)
-        self.track(f"{pro}#board")
+        self.track(f"{pro}#board,net_settings")
+        self.board_setup(pro)
         self.track(str(Path(pro).with_suffix(".kicad_dru")))
         sch, pcb, board = self.board_inputs()
         # The PCB itself keeps changing during routing; stage 2 locks its placement manifest instead.
@@ -239,6 +267,7 @@ class Check:
         self.need(pro, "project (.kicad_pro)")
         self.files.pop(pro, None)  # GUI rewrites cosmetic keys; hash only what affects checks
         self.track(f"{pro}#board,net_settings,erc")
+        self.board_setup(pro)
         dru = str(Path(pro).with_suffix(".kicad_dru"))
         self.track(dru)
         sch, pcb, board = self.board_inputs()

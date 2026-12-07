@@ -84,5 +84,13 @@
       "applies": null,
       "note": ""
     }
-  }
+  },
+  "fab_minimums": {
+    "min_clearance": null,
+    "min_copper_edge_clearance": null,
+    "min_track_width": null,
+    "min_through_hole_diameter": null,
+    "min_via_diameter": null
+  },
+  "min_trace_angle_deg": null
 }
