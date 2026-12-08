@@ -9,6 +9,12 @@
 - Keep `.kicad_sch`, `.kicad_pcb`, `.kicad_pro` with the same name in one folder (KiCad parity needs it).
 - Write fab notes (`release.fab_notes`): stackup, thickness, copper, finish, impedance, via treatment, and a
   parts list for hand-fitted items.
+- Keep hand-fitted THT parts in the master BOM (CI checks schematic coverage); for PCBA, either deselect them
+  at upload or export a separate SMT-only BOM without altering the locked master.
+- On the assembler portal, confirm PCB specs (finish, color) match the intended PCBA tier, verify no required
+  part is deselected (`Qty = 0` / warning), and back-port any portal part substitutions or DNP changes into
+  the schematic and BOM.
+- Keep `.gitignore` excluding KiCad transient files (`*.kicad_prl`, `~*.lck`, `*-backups/`).
 
 ## CI checks
 All Stage 3 checks plus KiCad schematic parity, BOM re-check, every CPL row against the board

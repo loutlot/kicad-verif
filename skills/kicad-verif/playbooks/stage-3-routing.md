@@ -22,6 +22,8 @@ Principles: `tool-fit-routing`, `thermal-and-emi-first`, `edge-not-center`.
   fixes back into them or the next regeneration undoes them.
 - A fix (moving vias, rerouting) can create new violations elsewhere: re-run all checks, not only the one fixed.
 - Refill zones and save before running CI.
+- Silkscreen: include board revision, verify power/polarity labels against actual nets and pad coordinates
+  (not by eye), and mark selective hand-solder pins on multi-pin connectors.
 
 ## CI checks
 Netlist vs. board, DRC with refill (disabled and excluded checks reported), zero unconnected, placement

@@ -4,6 +4,8 @@ Principles: `datasheet-ground-truth`, `no-unverified-progression`.
 
 ## Work
 - Choose orderable parts (exact MPN, and distributor number if the assembler needs one). No placeholders.
+- For PCBA: prefer the assembler's standard/basic library, consolidate equivalent parts to one MPN to avoid
+  extra feeder fees, and verify stock covers the planned batch plus repeat builds.
 - Check each part against its datasheet at worst-case conditions: absolute maximums on **every** pin,
   derating at operating temperature, effective capacitance under DC bias, inductor saturation and RMS.
 - For each applicable risk, record the calculation or evidence: protection actually clears or limits the
