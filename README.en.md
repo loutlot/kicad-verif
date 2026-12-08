@@ -52,16 +52,47 @@ Disabled and excluded KiCad checks are also surfaced as WARN.
 - Python 3.9+ (standard library only)
 - `kicad-cli` (override path via `KICAD_CLI`; tested with KiCad 10.0.4)
 
-### Setup and usage
+### 1. Add the skill to your AI agent
+
+Clone the repo and link `skills/kicad-verif` into your agent's skills directory (Cursor, Claude Code, Codex, etc.):
 
 ```bash
 git clone https://github.com/loutlot/kicad-verif.git
-cp kicad-verif/examples/kicad-verif.json <kicad-project>/   # fill in your board's specs & fab limits
+
+# Example: register as a skill in Cursor / Claude Code
+ln -s "$(pwd)/kicad-verif/skills/kicad-verif" ~/.cursor/skills/kicad-verif
+# or ~/.claude/skills/kicad-verif, depending on your harness
 ```
 
-Point your AI agent at `skills/kicad-verif/SKILL.md`. Run verification and lock each stage as you go:
+Or just ask your AI agent to set it up for you:
+
+```text
+Clone https://github.com/loutlot/kicad-verif and install the kicad-verif skill so I can use it here.
+```
+
+### 2. Invoke the skill to start designing
+
+Call `/kicad-verif` (or tell your agent to use the `kicad-verif` skill) in chat. The agent will handle `kicad-verif.json` setup, mechanical checks, independent audits, and gate locking stage by stage.
+
+**Design a board from scratch:**
+
+```text
+/kicad-verif I want to design a USB-C powered ESP32-S3 sensor board for JLCPCB 4-layer PCBA. Start from Stage 0.
+```
+
+**Review an existing KiCad board:**
+
+```text
+/kicad-verif Make a copy of this KiCad project and run --review through Stage 4 to find any issues.
+```
+
+### Running verification commands manually
+
+If you prefer running the harness scripts directly, copy `kicad-verif.json` into your project first:
 
 ```bash
+cp kicad-verif/examples/kicad-verif.json <kicad-project>/   # fill in your board's specs & fab limits
+
 # 1. Run mechanical checks
 python3 kicad-verif/scripts/ci_verify.py --dir <project> --stage 0
 
@@ -73,11 +104,8 @@ python3 kicad-verif/scripts/gate_check.py lock \
 
 # Check current gate status
 python3 kicad-verif/scripts/gate_check.py status --dir <project>
-```
 
-To review an existing board without locking gates, run `--review` on a copy:
-
-```bash
+# Review an existing board without locking gates
 python3 kicad-verif/scripts/ci_verify.py --dir <project-copy> --stage 4 --review
 ```
 

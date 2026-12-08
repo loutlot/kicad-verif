@@ -56,16 +56,47 @@ AI エージェントに基板設計を任せると、「ERC / DRC のエラー�
 - Python 3.9 以上（標準ライブラリのみで動作）
 - `kicad-cli`（パスが異なる場合は環境変数 `KICAD_CLI` で指定可能。KiCad 10.0.4 で動作確認済み）
 
-### セットアップと実行
+### 1. スキルを AI エージェントに入れる
+
+リポジトリを clone して、お使いの AI エージェント（Cursor / Claude Code / Codex 等）のスキルディレクトリに配置するか、チャットで直接読み込ませます。
 
 ```bash
 git clone https://github.com/loutlot/kicad-verif.git
-cp kicad-verif/examples/kicad-verif.json <KiCadプロジェクト>/   # 基板の要件・製造条件を記入
+
+# 例: Cursor / Claude Code にスキルとして登録する場合
+ln -s "$(pwd)/kicad-verif/skills/kicad-verif" ~/.cursor/skills/kicad-verif
+# または ~/.claude/skills/kicad-verif など、お使いの環境のスキル配置先へ
 ```
 
-設計を進める AI エージェントには `skills/kicad-verif/SKILL.md` を読み込ませてください。各ステージの検証とロックは以下のコマンドで行います。
+配置が面倒な場合は、AI エージェントにそのまま頼むだけでも OK です。
+
+```text
+https://github.com/loutlot/kicad-verif を clone して、この環境のスキルとして使えるように入れて。
+```
+
+### 2. スキルを呼び出して開発を始める
+
+あとは普段のチャットで `/kicad-verif`（または「`kicad-verif` スキルを使って〜」）と呼び出すだけです。エージェントが `kicad-verif.json` のセットアップから、各ステージの機械チェック・独立監査・ゲートロックまで順に進めてくれます。
+
+**ゼロから基板を設計するとき：**
+
+```text
+/kicad-verif USB-C 給電・ESP32-S3 搭載のセンサー基板を設計したい。JLCPCB の 4 層 PCBA 前提で Stage 0 から進めて。
+```
+
+**既存の KiCad 基板をレビューしたいとき：**
+
+```text
+/kicad-verif この KiCad プロジェクトのコピーを作って、--review で Stage 4 までチェックして問題点を洗い出して。
+```
+
+### 手動で検証コマンドを実行する場合
+
+エージェント任せではなく自分で直接コマンドを叩く場合は、プロジェクトに `kicad-verif.json` をコピーしたうえで以下を実行します。
 
 ```bash
+cp kicad-verif/examples/kicad-verif.json <KiCadプロジェクト>/   # 基板の要件・製造条件を記入
+
 # 1. 機械チェックを実行
 python3 kicad-verif/scripts/ci_verify.py --dir <プロジェクト> --stage 0
 
@@ -77,11 +108,8 @@ python3 kicad-verif/scripts/gate_check.py lock \
 
 # 現在の進行状況を確認
 python3 kicad-verif/scripts/gate_check.py status --dir <プロジェクト>
-```
 
-完成済みの基板を後からチェックしたい場合は、プロジェクトのコピーに対して `--review` を付けて実行します（レビュー専用のためゲートはロックできません）。
-
-```bash
+# 既存基板のレビュー専用実行（ゲートはロックされません）
 python3 kicad-verif/scripts/ci_verify.py --dir <プロジェクトのコピー> --stage 4 --review
 ```
 
